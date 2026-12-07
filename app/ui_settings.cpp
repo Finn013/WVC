@@ -21,6 +21,7 @@ const HotkeyDef kHotkeys[HA_COUNT] = {
     {L"Следующий медиафайл", MOD_CONTROL | MOD_SHIFT, '5'},
     {L"Спрятать / вернуть окно", 0, 0},
     {L"Пауза / продолжить", MOD_CONTROL | MOD_SHIFT, '6'},
+    {L"Звук в Zoom: выкл / вкл звук программы", MOD_CONTROL | MOD_SHIFT, 'M'},
 };
 UINT g_hk[HA_COUNT];
 std::wstring g_hotkeyNote;
@@ -412,6 +413,7 @@ void DoImportJson(HWND owner) {
 
 void ReloadAfterImport() {
     LoadHotkeys();
+    AudioUiReload();
     RegisterHotkeys(g_main);
     UiSelect(0);
     UiRefresh();

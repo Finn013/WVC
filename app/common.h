@@ -1,4 +1,4 @@
-// WVC 0.15 — лёгкая виртуальная камера в стиле OBS: сцены, любое число источников, размещение мышью.
+// WVC 0.16 — лёгкая виртуальная камера в стиле OBS: сцены, любое число источников, размещение мышью.
 // Общие объявления для всех файлов приложения.
 #pragma once
 
@@ -40,8 +40,8 @@
 #include <thread>
 #include <vector>
 
-#define WVC_VERSION L"0.15"
-#define WVC_VERSION_NUM 15  // minor number, for the update check
+#define WVC_VERSION L"0.16"
+#define WVC_VERSION_NUM 16  // minor number, for the update check
 
 template <class T> static inline void SafeRelease(T*& p) {
     if (p) {
@@ -576,7 +576,7 @@ void UndoPoll(bool userBusy);
 bool UndoStep(bool redo);
 bool UndoAvailable(bool redo);
 // docks.cpp: panels under the preview
-enum { DOCK_NEXT = 0, DOCK_SCENES, DOCK_SOURCES, DOCK_TRANS, DOCK_CONTROLS, DOCK_COUNT };
+enum { DOCK_NEXT = 0, DOCK_SCENES, DOCK_SOURCES, DOCK_TRANS, DOCK_CONTROLS, DOCK_AUDIO, DOCK_COUNT };
 struct DockState {
     int order[DOCK_COUNT];
     bool vis[DOCK_COUNT];
@@ -601,7 +601,7 @@ void RestoreHiddenWindow();
 void OpenSettings(int page);
 enum HotkeyAction {
     HA_TOGGLE = 0, HA_SELECT, HA_MONITOR, HA_CURSOR, HA_SWAPNEXT, HA_ITEMVIS, HA_TEXT, HA_SCENE1, HA_SCENE2, HA_SCENE3,
-    HA_SCENE4, HA_SWAPTOP, HA_MEDIA_NEXT, HA_HIDE_WINDOW, HA_PAUSE, HA_COUNT
+    HA_SCENE4, HA_SWAPTOP, HA_MEDIA_NEXT, HA_HIDE_WINDOW, HA_PAUSE, HA_AUDIO_MUTE, HA_COUNT
 };
 struct HotkeyDef {
     const wchar_t* name;
@@ -627,3 +627,55 @@ void ReloadAfterImport();
 void RestartCameraForFormat(const wchar_t* note);
 void RestartCamera();  // 0.15: «Перезапустить камеру» — a new shared memory block / generation
 bool WritePlaceholder(const std::wstring& image);  // for the camera DLL while WVC is closed (empty = built in)
+
+// ---------------------------------------------------------------------------
+// audio.cpp (0.16): «Звук в Zoom» — the sound of one program (process loopback, Windows 10 2004+) is played into
+// VB-CABLE «CABLE Input»; Zoom takes «CABLE Output» as its microphone. The real microphone can be mixed in.
+// One worker thread does everything; nothing here blocks the UI.
+// ---------------------------------------------------------------------------
+struct AudioCfg {
+    bool on = false;          // «Передавать звук в Zoom»
+    std::wstring exe;         // program to capture, by exe name ("chrome.exe"); empty = only the microphone
+    int vol = 100;            // %, 0..200
+    bool muted = false;       // «Выкл звук» (the program only)
+    bool micOn = false;       // «Подмешивать мой микрофон»
+    std::wstring micId;       // IMMDevice id; empty = the default microphone
+    std::wstring micName;
+    int micVol = 100;         // %, 0..200
+};
+enum { AU_OFF = 0, AU_WAIT_PROC, AU_CAPTURING, AU_ERROR, AU_OS_OLD, AU_NO_EXE };
+struct AudioStatus {
+    bool running = false;
+    int cable = -1;              // -1 not looked yet, 0 not found, 1 found
+    std::wstring cableName;
+    int cap = AU_OFF;            // AU_*
+    std::wstring exe, err;       // target / last capture error (with HRESULT)
+    DWORD pid = 0;
+    int mic = 0;                 // 0 off, 1 open, 2 error
+    std::wstring micName, micErr;
+    std::wstring renderErr;
+    DWORD osBuild = 0;
+};
+void AudioSetConfig(const AudioCfg& c);   // starts / stops / reconfigures the worker
+AudioCfg AudioGetConfig();
+AudioStatus AudioGetStatus();
+void AudioTakeLevels(float* prog, float* mic);  // peaks (0..1, after the volume) since the last call
+bool AudioProcessLoopbackOk(DWORD* build);      // Windows 10 2004 (19041) or newer
+struct AudioApp {
+    DWORD pid = 0;
+    std::wstring exe, title;
+    bool session = false, active = false;  // has an audio session / is playing right now
+};
+std::vector<AudioApp> AudioListApps();    // programs with audio sessions first, then other programs with windows
+struct AudioDev {
+    std::wstring id, name;
+};
+std::vector<AudioDev> AudioListMics();    // active microphones (VB-CABLE «CABLE Output» left out)
+struct AudioCableInfo {
+    bool found = false;        // «CABLE Input» (render) present
+    bool isDefault = false;    // it is the Windows default output: the program would go to Zoom twice / not be heard
+    std::wstring name;
+};
+AudioCableInfo AudioCableCheck();         // UI thread, cached for 3 s
+void AudioShutdown(DWORD waitMs);         // exit: stop the worker, wait up to waitMs
+void AudioUiReload();                     // ui_main.cpp: settings imported from JSON

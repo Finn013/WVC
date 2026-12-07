@@ -4,7 +4,7 @@
 
 DockState g_docks;
 
-static const int kDefWeight[DOCK_COUNT] = {300, 220, 260, 190, 180};
+static const int kDefWeight[DOCK_COUNT] = {300, 220, 260, 190, 180, 260};
 
 void DocksReset() {
     for (int i = 0; i < DOCK_COUNT; ++i) {
@@ -41,15 +41,18 @@ void DocksLoad() {
     if (!g_ini.HasSection(sec)) return;
     std::vector<int> ord = Ints(g_ini.Str(sec, L"Order")), vis = Ints(g_ini.Str(sec, L"Visible")),
                      col = Ints(g_ini.Str(sec, L"Collapsed")), w = Ints(g_ini.Str(sec, L"Widths"));
-    // the order must be a permutation of 0..4
+    // the order must be a permutation; panels added in newer versions (0.16 «Звук») are appended at the end
     bool seen[DOCK_COUNT] = {};
-    bool okOrder = ord.size() == DOCK_COUNT;
+    bool okOrder = !ord.empty() && ord.size() <= DOCK_COUNT;
     for (int v : ord) {
         if (v < 0 || v >= DOCK_COUNT || seen[v]) okOrder = false;
         else seen[v] = true;
     }
-    if (okOrder)
+    if (okOrder) {
+        for (int d = 0; d < DOCK_COUNT; ++d)
+            if (!seen[d]) ord.push_back(d);
         for (int i = 0; i < DOCK_COUNT; ++i) g_docks.order[i] = ord[static_cast<size_t>(i)];
+    }
     for (int i = 0; i < DOCK_COUNT; ++i) {
         if (i < static_cast<int>(vis.size())) g_docks.vis[i] = vis[static_cast<size_t>(i)] != 0;
         if (i < static_cast<int>(col.size())) g_docks.coll[i] = col[static_cast<size_t>(i)] != 0;

@@ -172,10 +172,13 @@ namespace {
 enum {
     IDC_PROGRAM = 100, IDC_NEXTPV, IDC_NEXT_COMBO, IDC_SWAP, IDC_SCENES, IDC_SC_ADD, IDC_SC_DEL, IDC_SC_REN, IDC_SC_UP,
     IDC_SC_DOWN, IDC_SOURCES, IDC_SR_ADD, IDC_SR_DEL, IDC_SR_PROPS, IDC_SR_UP, IDC_SR_DOWN, IDC_TR_TYPE, IDC_TR_MS,
-    IDC_TR_SPIN, IDC_START, IDC_PAUSE, IDC_SETTINGS, IDC_EXIT, IDC_TR_DIR, IDC_TR_EASE, IDC_RESTARTCAM, IDC_LAST
+    IDC_TR_SPIN, IDC_START, IDC_PAUSE, IDC_SETTINGS, IDC_EXIT, IDC_TR_DIR, IDC_TR_EASE, IDC_RESTARTCAM,
+    // 0.16: «Звук»
+    IDC_AU_ON, IDC_AU_MUTE, IDC_AU_PROC, IDC_AU_REFRESH, IDC_AU_VOL, IDC_AU_METER, IDC_AU_MIC, IDC_AU_MICDEV, IDC_AU_MICVOL,
+    IDC_AU_MICMETER, IDC_AU_STATUS, IDC_AU_INSTALL, IDC_LAST
 };
 enum {
-    ID_TRAY_OPEN = 900, ID_TRAY_TOGGLE, ID_TRAY_PAUSE, ID_TRAY_SWAP, ID_TRAY_EXIT, ID_TRAY_RESTARTCAM, ID_TRAY_SCENE0 = 920,  // .. 999
+    ID_TRAY_OPEN = 900, ID_TRAY_TOGGLE, ID_TRAY_PAUSE, ID_TRAY_SWAP, ID_TRAY_EXIT, ID_TRAY_RESTARTCAM, ID_TRAY_AUDIO, ID_TRAY_SCENE0 = 920,  // .. 999
     ID_MENU_SETTINGS = 1200, ID_MENU_EXPORT, ID_MENU_IMPORT, ID_MENU_EXIT, ID_MENU_UNDO, ID_MENU_REDO, ID_MENU_DOCK0,
     ID_MENU_DOCKRESET = ID_MENU_DOCK0 + 8, ID_MENU_LOG, ID_MENU_UPDATES, ID_MENU_ABOUT, ID_MENU_EDITNEXT, ID_MENU_README, ID_MENU_RESTARTCAM,
     ID_M_PROPS = 1000, ID_M_RESET, ID_M_FIT, ID_M_STRETCH, ID_M_CENTER, ID_M_CENTERH, ID_M_CENTERV, ID_M_ROTCW,
@@ -207,6 +210,14 @@ RECT g_statusRect{};
 int g_titleH = 22;
 
 HWND C(int id) { return g_c[id]; }
+
+// 0.16: «Звук» dock state (the worker lives in audio.cpp)
+AudioCfg g_auUi;                 // what the dock shows and settings.ini [Audio] holds
+std::vector<AudioApp> g_auApps;  // program list (combo item data = index, -1 = separator)
+std::vector<AudioDev> g_auMics;  // microphone list (combo item data = index, -1 default, -2 saved but absent)
+float g_auLvl = 0, g_auMicLvl = 0;
+int g_auCable = -1;              // last seen: 1 found, 0 not (the install button shows when 0)
+bool g_auSyncing = false;
 
 void SetTextIfChanged(HWND h, const std::wstring& text) {
     if (!h) return;
@@ -2290,7 +2301,7 @@ void UiStatus() {
             if (state != logged) {
                 if (logged != -1 || state != 0) {
                     if (state == 2)
-                        LogErr(L"Камеру открыло приложение со старой версией WVCCam.dll (не 0.15): переустановите камеру "
+                        LogErr(L"Камеру открыло приложение со старой версией WVCCam.dll (старее 0.15): переустановите камеру "
                                L"(«Настройки → Дополнительно») и перезапустите Zoom/Telegram/браузер");
                     else
                         LogMsg(state == 1 ? L"Камеру читает приложение: да" : L"Камеру читает приложение: нет");
@@ -2351,7 +2362,7 @@ struct DockDrag {
     bool moved = false;
     int dropIdx = -1, dropX = 0;
 } g_dd;
-const wchar_t* const kDockTitles[DOCK_COUNT] = {L"Следующий", L"Сцены", L"Источники", L"Переходы", L"Управление"};
+const wchar_t* const kDockTitles[DOCK_COUNT] = {L"Следующий", L"Сцены", L"Источники", L"Переходы", L"Управление", L"Звук"};
 
 std::vector<int> DockCtls(int d) {
     switch (d) {
@@ -2359,6 +2370,9 @@ std::vector<int> DockCtls(int d) {
     case DOCK_SCENES: return {IDC_SCENES, IDC_SC_ADD, IDC_SC_DEL, IDC_SC_REN, IDC_SC_UP, IDC_SC_DOWN};
     case DOCK_SOURCES: return {IDC_SOURCES, IDC_SR_ADD, IDC_SR_DEL, IDC_SR_PROPS, IDC_SR_UP, IDC_SR_DOWN};
     case DOCK_TRANS: return {IDC_TR_TYPE, IDC_TR_DIR, IDC_TR_EASE, IDC_TR_MS, IDC_TR_SPIN};
+    case DOCK_AUDIO:
+        return {IDC_AU_ON, IDC_AU_MUTE, IDC_AU_PROC, IDC_AU_REFRESH, IDC_AU_VOL, IDC_AU_METER, IDC_AU_MIC, IDC_AU_MICDEV,
+                IDC_AU_MICVOL, IDC_AU_MICMETER, IDC_AU_STATUS, IDC_AU_INSTALL};
     default: return {IDC_START, IDC_PAUSE, IDC_RESTARTCAM, IDC_SETTINGS, IDC_EXIT};
     }
 }
@@ -2503,6 +2517,37 @@ void Layout(HWND hwnd) {
         MoveWindow(C(IDC_SETTINGS), d.left + pad, y, bw, bh + 2, TRUE);
         y += bh + 2 + pad;
         MoveWindow(C(IDC_EXIT), d.left + pad, y, bw, bh + 2, TRUE);
+    }
+    if (g_docks.vis[DOCK_AUDIO] && !g_docks.coll[DOCK_AUDIO]) {
+        const RECT d = g_dock[DOCK_AUDIO];
+        const int x = d.left + pad, cw = d.right - d.left - 2 * pad;
+        int y = d.top + th + pad;
+        const int muteW = (std::min)(S(96), cw / 3), rw = S(30), th2 = S(24);
+        MoveWindow(C(IDC_AU_ON), x, y, cw - muteW - pad, bh, TRUE);
+        MoveWindow(C(IDC_AU_MUTE), x + cw - muteW, y, muteW, bh, TRUE);
+        y += bh + pad;
+        MoveWindow(C(IDC_AU_PROC), x, y, cw - rw - pad, S(320), TRUE);
+        MoveWindow(C(IDC_AU_REFRESH), x + cw - rw, y, rw, bh, TRUE);
+        y += bh + pad;
+        const int mw = cw * 2 / 5;
+        MoveWindow(C(IDC_AU_VOL), x, y, cw - mw - pad, th2, TRUE);
+        MoveWindow(C(IDC_AU_METER), x + cw - mw, y + S(7), mw, S(10), TRUE);
+        y += th2 + pad;
+        const int mb = (std::min)(S(150), cw * 2 / 5);
+        MoveWindow(C(IDC_AU_MIC), x, y, mb, bh, TRUE);
+        MoveWindow(C(IDC_AU_MICDEV), x + mb + pad, y, cw - mb - pad, S(300), TRUE);
+        y += bh + pad;
+        MoveWindow(C(IDC_AU_MICVOL), x, y, cw - mw - pad, th2, TRUE);
+        MoveWindow(C(IDC_AU_MICMETER), x + cw - mw, y + S(7), mw, S(10), TRUE);
+        y += th2 + pad;
+        int bottom = d.bottom - pad;
+        if (g_auCable == 0) {
+            MoveWindow(C(IDC_AU_INSTALL), x, bottom - bh, cw, bh, TRUE);
+            bottom -= bh + pad;
+        } else {
+            ShowWindow(C(IDC_AU_INSTALL), SW_HIDE);
+        }
+        MoveWindow(C(IDC_AU_STATUS), x, y, cw, (std::max)(S(16), bottom - y), TRUE);
     }
     RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
 }
@@ -2787,6 +2832,9 @@ void DrawButton(const DRAWITEMSTRUCT* di) {
     COLORREF bg = kDarkBtn;
     if (id == IDC_START) bg = g_streaming ? RGB(170, 45, 45) : RGB(40, 120, 70);
     if (id == IDC_SWAP) bg = RGB(52, 86, 160);
+    if (id == IDC_AU_ON && g_auUi.on) bg = RGB(40, 120, 70);
+    if (id == IDC_AU_MIC && g_auUi.micOn) bg = RGB(40, 104, 72);
+    if (id == IDC_AU_MUTE && g_auUi.muted) bg = RGB(170, 45, 45);
     if (pressed) bg = RGB(std::min(255, GetRValue(bg) + 25), std::min(255, GetGValue(bg) + 25), std::min(255, GetBValue(bg) + 25));
     HBRUSH b = CreateSolidBrush(disabled ? RGB(50, 51, 57) : bg);
     HPEN pen = CreatePen(PS_SOLID, 1, RGB(85, 88, 98));
@@ -2842,6 +2890,305 @@ HWND Mk(HWND parent, const wchar_t* cls, const wchar_t* text, DWORD style, int i
     if (h && id > 0 && id < IDC_LAST) g_c[id] = h;
     if (h) SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(g_font), FALSE);
     return h;
+}
+
+// ---------------------------------------------------------------------------
+// 0.16: dock «Звук» — the sound of one program into VB-CABLE for Zoom (worker: audio.cpp)
+// ---------------------------------------------------------------------------
+const wchar_t* const kAuSec = L"Audio";
+const wchar_t* const kCableUrl = L"https://vb-audio.com/Cable/";
+
+void AudioLoadIni() {
+    AudioCfg c;
+    c.on = g_ini.Int(kAuSec, L"On", 0) != 0;
+    c.exe = g_ini.Str(kAuSec, L"Exe");
+    c.vol = std::clamp(g_ini.Int(kAuSec, L"Volume", 100), 0, 200);
+    c.muted = g_ini.Int(kAuSec, L"Muted", 0) != 0;
+    c.micOn = g_ini.Int(kAuSec, L"MicOn", 0) != 0;
+    c.micId = g_ini.Str(kAuSec, L"MicId");
+    c.micName = g_ini.Str(kAuSec, L"MicName");
+    c.micVol = std::clamp(g_ini.Int(kAuSec, L"MicVolume", 100), 0, 200);
+    g_auUi = c;
+}
+
+void AudioSaveIni() {
+    g_ini.SetInt(kAuSec, L"On", g_auUi.on);
+    g_ini.Set(kAuSec, L"Exe", g_auUi.exe);
+    g_ini.SetInt(kAuSec, L"Volume", g_auUi.vol);
+    g_ini.SetInt(kAuSec, L"Muted", g_auUi.muted);
+    g_ini.SetInt(kAuSec, L"MicOn", g_auUi.micOn);
+    g_ini.Set(kAuSec, L"MicId", g_auUi.micId);
+    g_ini.Set(kAuSec, L"MicName", g_auUi.micName);
+    g_ini.SetInt(kAuSec, L"MicVolume", g_auUi.micVol);
+    g_projDirty = true;  // written with the next save (≤ 1 s)
+}
+
+// "♪ chrome.exe — YouTube" / "C:\...\app.exe" / "spotify" -> "spotify.exe"
+std::wstring AuExeFromText(std::wstring t) {
+    t = Trim(t);
+    if (t.rfind(L"♪", 0) == 0) t = Trim(t.substr(1));
+    if (t.rfind(L"──", 0) == 0) return L"";
+    const size_t dash = t.find(L" — ");
+    if (dash != std::wstring::npos) t = t.substr(0, dash);
+    t = Trim(t);
+    if (t.size() >= 2 && t.front() == L'"' && t.back() == L'"') t = t.substr(1, t.size() - 2);
+    if (t.find_first_of(L"\\/") != std::wstring::npos) t = FileNameOf(t);
+    if (t.empty()) return t;
+    if (t.size() < 4 || _wcsicmp(t.c_str() + t.size() - 4, L".exe") != 0) t += L".exe";
+    return t;
+}
+
+void AudioUiSync() {
+    if (!C(IDC_AU_ON)) return;
+    g_auSyncing = true;
+    SetTextIfChanged(C(IDC_AU_ON), g_auUi.on ? L"☑  Передавать звук в Zoom" : L"☐  Передавать звук в Zoom");
+    SetTextIfChanged(C(IDC_AU_MUTE), g_auUi.muted ? L"Вкл звук" : L"Выкл звук");
+    SetTextIfChanged(C(IDC_AU_MIC), g_auUi.micOn ? L"☑  Мой микрофон" : L"☐  Мой микрофон");
+    for (int id : {IDC_AU_ON, IDC_AU_MUTE, IDC_AU_MIC}) InvalidateRect(C(id), nullptr, FALSE);
+    {
+        wchar_t b[512] = {};
+        GetWindowTextW(C(IDC_AU_PROC), b, 512);
+        HWND f = GetFocus();
+        const bool typing = f && (f == C(IDC_AU_PROC) || GetParent(f) == C(IDC_AU_PROC));
+        if (!typing && _wcsicmp(AuExeFromText(b).c_str(), g_auUi.exe.c_str()) != 0) SetWindowTextW(C(IDC_AU_PROC), g_auUi.exe.c_str());
+    }
+    SendMessageW(C(IDC_AU_VOL), TBM_SETPOS, TRUE, g_auUi.vol);
+    SendMessageW(C(IDC_AU_MICVOL), TBM_SETPOS, TRUE, g_auUi.micVol);
+    // microphone combo: select the saved one
+    HWND mc = C(IDC_AU_MICDEV);
+    const int n = static_cast<int>(SendMessageW(mc, CB_GETCOUNT, 0, 0));
+    int sel = 0;
+    for (int i = 0; i < n; ++i) {
+        const LRESULT dta = SendMessageW(mc, CB_GETITEMDATA, i, 0);
+        if (dta >= 0 && dta < static_cast<LRESULT>(g_auMics.size()) && g_auMics[static_cast<size_t>(dta)].id == g_auUi.micId) sel = i;
+        if (dta == -2) sel = i;
+    }
+    SendMessageW(mc, CB_SETCURSEL, sel, 0);
+    EnableWindow(C(IDC_AU_MICDEV), g_auUi.micOn);
+    EnableWindow(C(IDC_AU_MICVOL), g_auUi.micOn);
+    g_auSyncing = false;
+}
+
+void AudioApply() {
+    AudioSaveIni();
+    AudioSetConfig(g_auUi);
+    AudioUiSync();
+}
+
+void AudioFillApps() {
+    HWND cb = C(IDC_AU_PROC);
+    if (!cb) return;
+    g_auApps = AudioListApps();
+    g_auSyncing = true;
+    SendMessageW(cb, CB_RESETCONTENT, 0, 0);
+    bool sep = false, anySession = false;
+    for (size_t i = 0; i < g_auApps.size(); ++i) {
+        const AudioApp& a = g_auApps[i];
+        if (a.session) anySession = true;
+        if (!a.session && !sep) {
+            sep = true;
+            const int k = static_cast<int>(SendMessageW(cb, CB_ADDSTRING, 0,
+                reinterpret_cast<LPARAM>(anySession ? L"── другие открытые программы ──" : L"── сейчас звук никто не играет; открытые программы ──")));
+            SendMessageW(cb, CB_SETITEMDATA, k, static_cast<LPARAM>(-1));
+        }
+        std::wstring t = (a.active ? L"♪ " : L"") + a.exe;
+        if (!a.title.empty()) t += L" — " + a.title;
+        if (t.size() > 120) t = t.substr(0, 117) + L"…";
+        const int k = static_cast<int>(SendMessageW(cb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(t.c_str())));
+        SendMessageW(cb, CB_SETITEMDATA, k, static_cast<LPARAM>(i));
+    }
+    SetWindowTextW(cb, g_auUi.exe.c_str());
+    g_auSyncing = false;
+}
+
+void AudioFillMics() {
+    HWND mc = C(IDC_AU_MICDEV);
+    if (!mc) return;
+    g_auMics = AudioListMics();
+    g_auSyncing = true;
+    SendMessageW(mc, CB_RESETCONTENT, 0, 0);
+    int k = static_cast<int>(SendMessageW(mc, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Микрофон Windows по умолчанию")));
+    SendMessageW(mc, CB_SETITEMDATA, k, static_cast<LPARAM>(-1));
+    bool have = g_auUi.micId.empty();
+    for (size_t i = 0; i < g_auMics.size(); ++i) {
+        k = static_cast<int>(SendMessageW(mc, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(g_auMics[i].name.c_str())));
+        SendMessageW(mc, CB_SETITEMDATA, k, static_cast<LPARAM>(i));
+        if (g_auMics[i].id == g_auUi.micId) have = true;
+    }
+    if (!have) {  // the saved microphone is not plugged in now: keep it (it is opened when it comes back)
+        const std::wstring t = (g_auUi.micName.empty() ? std::wstring(L"Сохранённый микрофон") : g_auUi.micName) + L" (не подключён)";
+        k = static_cast<int>(SendMessageW(mc, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(t.c_str())));
+        SendMessageW(mc, CB_SETITEMDATA, k, static_cast<LPARAM>(-2));
+    }
+    g_auSyncing = false;
+    AudioUiSync();
+}
+
+void AudioChooseExe(const std::wstring& exe) {
+    if (_wcsicmp(exe.c_str(), g_auUi.exe.c_str()) == 0) return;
+    g_auUi.exe = exe;
+    if (!exe.empty() && !g_auUi.on) g_auUi.on = true;  // choosing a program = start sending it
+    LogMsg(L"Звук в Zoom: выбрана программа " + (exe.empty() ? std::wstring(L"(нет)") : exe));
+    AudioApply();
+    if (!exe.empty())
+        SetNote(L"Звук " + exe + L" идёт в VB-CABLE. В Zoom: Настройки → Звук → Микрофон «CABLE Output».");
+}
+
+void AudioToggleOn() {
+    g_auUi.on = !g_auUi.on;
+    LogMsg(g_auUi.on ? L"Звук в Zoom: включено пользователем" : L"Звук в Zoom: выключено пользователем");
+    AudioApply();
+    if (g_auUi.on && !AudioCableCheck().found)
+        SetNote(L"VB-CABLE не установлен — панель «Звук» → «Установить VB-CABLE…».");
+    else if (g_auUi.on && g_auUi.exe.empty())
+        SetNote(L"Выберите программу в списке панели «Звук».");
+    else
+        SetNote(g_auUi.on ? L"Звук в Zoom включён: микрофон в Zoom — «CABLE Output»." : L"Звук в Zoom выключен.");
+}
+
+void AudioToggleMute() {
+    g_auUi.muted = !g_auUi.muted;
+    LogMsg(g_auUi.muted ? L"Звук в Zoom: звук программы выключен (Выкл звук)" : L"Звук в Zoom: звук программы включён");
+    AudioApply();
+    std::wstring hk = g_hk[HA_AUDIO_MUTE] ? L" (" + HotkeyName(g_hk[HA_AUDIO_MUTE]) + L")" : L"";
+    SetNote(g_auUi.muted ? L"Звук программы в Zoom выключен" + hk + L"." : L"Звук программы в Zoom включён" + hk + L".");
+}
+
+void AudioShowInstall() {
+    ShellExecuteW(g_main, L"open", kCableUrl, nullptr, nullptr, SW_SHOWNORMAL);
+    MessageBoxW(g_main,
+                L"Открываю сайт VB-Audio (бесплатный драйвер VB-CABLE).\n\n"
+                L"1. На странице нажмите «Download» (VBCABLE_Driver_Pack…zip) и распакуйте архив в папку.\n"
+                L"2. Правой кнопкой по VBCABLE_Setup_x64.exe → «Запуск от имени администратора» → «Install Driver».\n"
+                L"3. Перезагрузите компьютер.\n"
+                L"4. В WVC: панель «Звук» → выберите программу → «Передавать звук в Zoom».\n"
+                L"5. В Zoom: Настройки → Звук → Микрофон «CABLE Output (VB-Audio Virtual Cable)».\n\n"
+                L"Не выбирайте «CABLE Input» динамиками по умолчанию в Windows — ваш звук останется в ваших динамиках.",
+                L"Установка VB-CABLE", MB_ICONINFORMATION);
+}
+
+std::wstring AuDb(float v) {
+    if (v < 0.001f) return L"тишина";
+    wchar_t b[32];
+    swprintf(b, 32, L"%.0f дБ", 20.0 * std::log10(static_cast<double>(v)));
+    return b;
+}
+
+// once a second: status lines, the install button
+void AudioUiTick() {
+    if (!C(IDC_AU_STATUS)) return;
+    const bool open = g_docks.vis[DOCK_AUDIO] && !g_docks.coll[DOCK_AUDIO];
+    if (!open && !g_auUi.on) return;
+    const AudioCableInfo ci = AudioCableCheck();
+    const int cable = ci.found ? 1 : 0;
+    if (cable != g_auCable) {
+        g_auCable = cable;
+        if (g_main) Layout(g_main);
+    }
+    const AudioStatus st = AudioGetStatus();
+    std::wstring s;
+    if (!ci.found)
+        s = L"✖ VB-CABLE не найден. «Установить VB-CABLE…»: скачать архив, запустить VBCABLE_Setup_x64.exe от имени "
+            L"администратора → Install Driver, перезагрузить компьютер.";
+    else if (ci.isDefault)
+        s = L"⚠ «CABLE Input» выбран в Windows динамиками по умолчанию — верните свои динамики (Параметры → Система → Звук).";
+    else
+        s = L"✔ CABLE найден.";
+    s += L"\r\n";
+    if (!g_auUi.on) {
+        s += L"Выключено.";
+    } else {
+        switch (st.cap) {
+        case AU_CAPTURING:
+            s += L"Захват: " + st.exe + L", уровень " + AuDb(g_auLvl) + (g_auUi.muted ? L" — звук выключен" : L"");
+            break;
+        case AU_WAIT_PROC: s += L"Захват: жду запуска " + st.exe + L"…"; break;
+        case AU_NO_EXE: s += L"Выберите программу в списке."; break;
+        case AU_OS_OLD:
+            s += L"Звук программы требует Windows 10 версии 2004 или новее (у вас сборка " + std::to_wstring(st.osBuild) + L").";
+            break;
+        case AU_ERROR: s += L"Ошибка: " + st.err; break;
+        default: s += L"Запуск…"; break;
+        }
+        if (!st.renderErr.empty() && ci.found) s += L"\r\nОшибка: " + st.renderErr;
+    }
+    if (g_auUi.on && g_auUi.micOn)
+        s += L"\r\n" + (st.mic == 1 ? L"Микрофон: " + AuDb(g_auMicLvl) : st.mic == 2 ? L"Ошибка: " + st.micErr : L"Микрофон: открываю…");
+    if (ci.found) s += L"\r\nZoom: выберите микрофон «CABLE Output».";
+    SetTextIfChanged(C(IDC_AU_STATUS), s);
+}
+
+// 20 times a second: meters
+void AudioMeterTick() {
+    float p = 0, m = 0;
+    AudioTakeLevels(&p, &m);
+    g_auLvl = (std::max)(p, g_auLvl * 0.85f);
+    g_auMicLvl = (std::max)(m, g_auMicLvl * 0.85f);
+    if (g_auLvl < 0.0005f) g_auLvl = 0;
+    if (g_auMicLvl < 0.0005f) g_auMicLvl = 0;
+    if (g_docks.vis[DOCK_AUDIO] && !g_docks.coll[DOCK_AUDIO]) {
+        InvalidateRect(C(IDC_AU_METER), nullptr, FALSE);
+        InvalidateRect(C(IDC_AU_MICMETER), nullptr, FALSE);
+    }
+}
+
+void DrawMeter(const DRAWITEMSTRUCT* di) {
+    HDC dc = di->hDC;
+    RECT r = di->rcItem;
+    FillRect(dc, &r, g_brList);
+    const bool micM = di->CtlID == IDC_AU_MICMETER;
+    const float v = micM ? g_auMicLvl : g_auLvl;
+    const bool dim = micM ? !g_auUi.micOn : (g_auUi.muted || !g_auUi.on);
+    double frac = 0;
+    if (v > 0.001f) frac = std::clamp((20.0 * std::log10(static_cast<double>(v)) + 60.0) / 60.0, 0.0, 1.0);
+    RECT b = r;
+    b.right = r.left + static_cast<int>((r.right - r.left) * frac);
+    const double db = v > 0 ? 20.0 * std::log10(static_cast<double>(v)) : -100;
+    COLORREF c = dim ? RGB(90, 92, 100) : db > -1 ? RGB(220, 60, 60) : db > -9 ? RGB(220, 190, 60) : RGB(60, 190, 90);
+    HBRUSH br = CreateSolidBrush(c);
+    if (b.right > b.left) FillRect(dc, &b, br);
+    DeleteObject(br);
+}
+
+void AudioCreateControls(HWND hwnd) {
+    const DWORD od = WS_TABSTOP | BS_OWNERDRAW;
+    Mk(hwnd, L"BUTTON", L"☐  Передавать звук в Zoom", od, IDC_AU_ON);
+    Mk(hwnd, L"BUTTON", L"Выкл звук", od, IDC_AU_MUTE);
+    HWND pc = Mk(hwnd, WC_COMBOBOXW, L"", WS_TABSTOP | CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_VSCROLL, IDC_AU_PROC);
+    SetWindowTheme(pc, L"DarkMode_CFD", nullptr);
+    SendMessageW(pc, CB_SETDROPPEDWIDTH, S(460), 0);
+    SendMessageW(pc, CB_SETCUEBANNER, 0, reinterpret_cast<LPARAM>(L"Программа: выберите или впишите имя .exe"));
+    Mk(hwnd, L"BUTTON", L"↻", od, IDC_AU_REFRESH);
+    HWND vol = Mk(hwnd, TRACKBAR_CLASSW, L"", WS_TABSTOP | TBS_HORZ | TBS_NOTICKS | TBS_TOOLTIPS, IDC_AU_VOL);
+    SendMessageW(vol, TBM_SETRANGE, TRUE, MAKELPARAM(0, 200));
+    SendMessageW(vol, TBM_SETPAGESIZE, 0, 10);
+    Mk(hwnd, L"STATIC", L"", SS_OWNERDRAW, IDC_AU_METER);
+    Mk(hwnd, L"BUTTON", L"☐  Мой микрофон", od, IDC_AU_MIC);
+    HWND mc = Mk(hwnd, WC_COMBOBOXW, L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, IDC_AU_MICDEV);
+    SetWindowTheme(mc, L"DarkMode_CFD", nullptr);
+    SendMessageW(mc, CB_SETDROPPEDWIDTH, S(360), 0);
+    HWND mv = Mk(hwnd, TRACKBAR_CLASSW, L"", WS_TABSTOP | TBS_HORZ | TBS_NOTICKS | TBS_TOOLTIPS, IDC_AU_MICVOL);
+    SendMessageW(mv, TBM_SETRANGE, TRUE, MAKELPARAM(0, 200));
+    SendMessageW(mv, TBM_SETPAGESIZE, 0, 10);
+    Mk(hwnd, L"STATIC", L"", SS_OWNERDRAW, IDC_AU_MICMETER);
+    Mk(hwnd, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, IDC_AU_STATUS);
+    Mk(hwnd, L"BUTTON", L"Установить VB-CABLE…", od, IDC_AU_INSTALL);
+    AudioFillApps();
+    AudioFillMics();
+    AudioUiSync();
+}
+
+void AudioAddTips() {
+    AddTip(IDC_AU_ON, L"Звук выбранной программы идёт в VB-CABLE: в Zoom выберите микрофон «CABLE Output». "
+                      L"В ваших динамиках программа звучит как обычно. Нужна Windows 10 версии 2004 или новее.");
+    AddTip(IDC_AU_MUTE, L"Выключить / включить звук программы в Zoom (по умолчанию Ctrl+Shift+M; меняется в «Настройки → Горячие клавиши»)");
+    AddTip(IDC_AU_PROC, L"Программы, которые сейчас звучат (♪), затем другие открытые. Можно вписать имя .exe и нажать Enter. "
+                        L"Браузер захватывается целиком (все вкладки).");
+    AddTip(IDC_AU_REFRESH, L"Обновить список программ и микрофонов");
+    AddTip(IDC_AU_VOL, L"Громкость программы в Zoom, 0–200 %");
+    AddTip(IDC_AU_MIC, L"Подмешивать ваш настоящий микрофон (тогда в Zoom оставьте микрофон «CABLE Output»)");
+    AddTip(IDC_AU_MICVOL, L"Громкость микрофона, 0–200 %");
+    AddTip(IDC_AU_INSTALL, L"Открыть https://vb-audio.com/Cable/ и показать, как установить");
 }
 
 void CreateControls(HWND hwnd) {
@@ -2901,6 +3248,8 @@ void CreateControls(HWND hwnd) {
     AddTip(IDC_TR_MS, L"0 — смена без перехода");
     AddTip(IDC_START, L"Камера «WVC Camera» начинает показывать сцену (Ctrl+Shift+F5). Остановлена — картинка паузы.");
     AddTip(IDC_PAUSE, L"Пауза: камера показывает картинку паузы, источники остаются включены (Ctrl+Shift+6)");
+    AudioCreateControls(hwnd);
+    AudioAddTips();
     AddTip(IDC_RESTARTCAM, L"Пересоздать камеру «WVC Camera», если Zoom/Telegram показывают чёрный кадр или заставку. "
                            L"Если не помогло — в Zoom переключите камеру на другую и обратно.");
 }
@@ -3026,6 +3375,7 @@ void OnHotkey(int a) {
     switch (a) {
     case HA_TOGGLE: ToggleStreaming(); return;
     case HA_PAUSE: TogglePause(); return;
+    case HA_AUDIO_MUTE: AudioToggleMute(); return;
     case HA_SWAPNEXT: SwapNext(); return;
     case HA_SELECT: {
         const int uid = firstOf({IT_REGION});
@@ -3259,6 +3609,14 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CTLCOLOREDIT:
     case WM_CTLCOLORSTATIC: {
         HDC dc = reinterpret_cast<HDC>(wp);
+        if (msg == WM_CTLCOLORSTATIC) {  // 0.16: the «Звук» panel's text and sliders sit on the panel colour
+            const int cid = GetDlgCtrlID(reinterpret_cast<HWND>(lp));
+            if (cid >= IDC_AU_ON && cid <= IDC_AU_INSTALL) {
+                SetTextColor(dc, cid == IDC_AU_STATUS ? RGB(200, 202, 210) : kDarkText);
+                SetBkColor(dc, kDarkPanel);
+                return reinterpret_cast<LRESULT>(g_brPanel);
+            }
+        }
         SetTextColor(dc, kDarkText);
         SetBkColor(dc, kDarkList);
         return reinterpret_cast<LRESULT>(g_brList);
@@ -3270,15 +3628,30 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_DRAWITEM: {
         const auto* di = reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
-        if (di->CtlType == ODT_BUTTON) DrawButton(di);
+        if (di->CtlType == ODT_STATIC && (di->CtlID == IDC_AU_METER || di->CtlID == IDC_AU_MICMETER)) DrawMeter(di);
+        else if (di->CtlType == ODT_BUTTON) DrawButton(di);
         else if (di->CtlID == IDC_SCENES) DrawSceneRow(di);
         else if (di->CtlID == IDC_SOURCES) DrawSourceRow(di);
         return TRUE;
     }
+    case WM_HSCROLL:
+        if (lp && (reinterpret_cast<HWND>(lp) == C(IDC_AU_VOL) || reinterpret_cast<HWND>(lp) == C(IDC_AU_MICVOL)) && !g_auSyncing) {
+            const int v = static_cast<int>(SendMessageW(reinterpret_cast<HWND>(lp), TBM_GETPOS, 0, 0));
+            if (reinterpret_cast<HWND>(lp) == C(IDC_AU_VOL)) g_auUi.vol = std::clamp(v, 0, 200);
+            else g_auUi.micVol = std::clamp(v, 0, 200);
+            AudioSaveIni();
+            AudioSetConfig(g_auUi);
+            if (LOWORD(wp) == TB_ENDTRACK)
+                SetNote(L"Громкость: программа " + std::to_wstring(g_auUi.vol) + L" %, микрофон " + std::to_wstring(g_auUi.micVol) + L" %.");
+            return 0;
+        }
+        break;
     case WM_TIMER:
         if (wp == kTimerStatus) {
             UiStatus();
+            AudioUiTick();
         } else if (wp == kTimerPreview) {
+            AudioMeterTick();
             if (IsWindowVisible(hwnd) && !IsIconic(hwnd)) {
                 InvalidateRect(C(IDC_PROGRAM), nullptr, FALSE);
                 static int k = 0;
@@ -3324,6 +3697,8 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             AppendMenuW(m, MF_STRING, ID_TRAY_TOGGLE, g_streaming ? L"■  Стоп камеры" : L"▶  Старт камеры");
             AppendMenuW(m, MF_STRING | (g_streaming ? 0 : MF_GRAYED), ID_TRAY_PAUSE, g_paused ? L"Продолжить" : L"Пауза");
             AppendMenuW(m, MF_STRING | (CameraDllLoaded() ? 0 : MF_GRAYED), ID_TRAY_RESTARTCAM, L"Перезапустить камеру");
+            AppendMenuW(m, MF_STRING | (g_auUi.on ? MF_CHECKED : 0), ID_TRAY_AUDIO,
+                        g_auUi.on ? L"Звук в Zoom: вкл" : L"Звук в Zoom: выкл");
             AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
             {
                 Project p = ProjSnapshot();
@@ -3408,6 +3783,67 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case IDC_RESTARTCAM: RestartCamera(); break;
         case ID_TRAY_EXIT:
         case IDC_EXIT: DestroyWindow(hwnd); break;  // a real exit, also with «закрывать в трей»
+        // 0.16: «Звук»
+        case ID_TRAY_AUDIO:
+        case IDC_AU_ON: AudioToggleOn(); break;
+        case IDC_AU_MUTE: AudioToggleMute(); break;
+        case IDC_AU_MIC:
+            g_auUi.micOn = !g_auUi.micOn;
+            LogMsg(g_auUi.micOn ? L"Звук в Zoom: подмешивание микрофона включено" : L"Звук в Zoom: подмешивание микрофона выключено");
+            AudioApply();
+            break;
+        case IDC_AU_REFRESH:
+            AudioFillApps();
+            AudioFillMics();
+            SetNote(L"Список программ и микрофонов обновлён (" + std::to_wstring(g_auApps.size()) + L" программ).");
+            break;
+        case IDC_AU_INSTALL: AudioShowInstall(); break;
+        case IDOK:  // Enter in the program field
+            if (GetFocus() && (GetFocus() == C(IDC_AU_PROC) || GetParent(GetFocus()) == C(IDC_AU_PROC))) {
+                wchar_t b[512] = {};
+                GetWindowTextW(C(IDC_AU_PROC), b, 512);
+                AudioChooseExe(AuExeFromText(b));
+            }
+            break;
+        case IDC_AU_PROC:
+            if (g_auSyncing) break;
+            if (code == CBN_DROPDOWN) {
+                wchar_t b[512] = {};
+                GetWindowTextW(C(IDC_AU_PROC), b, 512);
+                const std::wstring typed = b;
+                AudioFillApps();
+                if (!typed.empty()) SetWindowTextW(C(IDC_AU_PROC), typed.c_str());
+            } else if (code == CBN_SELCHANGE) {
+                const int k = static_cast<int>(SendMessageW(C(IDC_AU_PROC), CB_GETCURSEL, 0, 0));
+                const LRESULT dta = k >= 0 ? SendMessageW(C(IDC_AU_PROC), CB_GETITEMDATA, k, 0) : -1;
+                if (dta >= 0 && dta < static_cast<LRESULT>(g_auApps.size())) AudioChooseExe(g_auApps[static_cast<size_t>(dta)].exe);
+            } else if (code == CBN_KILLFOCUS) {
+                wchar_t b[512] = {};
+                GetWindowTextW(C(IDC_AU_PROC), b, 512);
+                if (wcsncmp(b, L"──", 2) != 0) AudioChooseExe(AuExeFromText(b));  // the separator row is not a program
+                AudioUiSync();
+            }
+            break;
+        case IDC_AU_MICDEV:
+            if (g_auSyncing) break;
+            if (code == CBN_DROPDOWN) {
+                AudioFillMics();
+            } else if (code == CBN_SELCHANGE) {
+                const int k = static_cast<int>(SendMessageW(C(IDC_AU_MICDEV), CB_GETCURSEL, 0, 0));
+                const LRESULT dta = k >= 0 ? SendMessageW(C(IDC_AU_MICDEV), CB_GETITEMDATA, k, 0) : -1;
+                if (dta == -1) {
+                    g_auUi.micId.clear();
+                    g_auUi.micName.clear();
+                } else if (dta >= 0 && dta < static_cast<LRESULT>(g_auMics.size())) {
+                    g_auUi.micId = g_auMics[static_cast<size_t>(dta)].id;
+                    g_auUi.micName = g_auMics[static_cast<size_t>(dta)].name;
+                }
+                if (dta != -2) {
+                    LogMsg(L"Звук в Zoom: выбран микрофон " + (g_auUi.micName.empty() ? std::wstring(L"по умолчанию") : L"«" + g_auUi.micName + L"»"));
+                    AudioApply();
+                }
+            }
+            break;
         case IDC_SETTINGS: OpenSettings(0); break;
         case IDC_NEXT_COMBO:
             if (code == CBN_SELCHANGE && !g_syncing) {
@@ -3523,6 +3959,14 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 }  // namespace
 
+// 0.16: settings imported from JSON — the «Звук» panel follows
+void AudioUiReload() {
+    AudioLoadIni();
+    AudioSetConfig(g_auUi);
+    AudioFillMics();
+    AudioUiSync();
+}
+
 void RestartCameraForFormat(const wchar_t* note) {
     RenderStop();
     RenderStart();
@@ -3605,6 +4049,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int nCmdShow) {
     for (const auto& n : startNotes) LogMsg(n);
     DocksLoad();
     LoadHotkeys();
+    AudioLoadIni();  // 0.16: «Звук в Zoom» — starts by itself when it was on
+    if (g_auUi.on) {
+        LogMsg(L"Звук в Zoom: включён с прошлого раза, программа " + (g_auUi.exe.empty() ? std::wstring(L"(не выбрана)") : g_auUi.exe));
+        AudioSetConfig(g_auUi);
+    }
     if (!LoadCameraDll()) LogErr(L"Не загрузился WVCCam.dll рядом с WVC.exe");
     RenderStart();  // the camera exists while WVC runs; Start / Stop only switch the picture
 
@@ -3688,7 +4137,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int nCmdShow) {
         AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(e), L"Правка");
         HMENU v = CreatePopupMenu();
         HMENU pn = CreatePopupMenu();
-        static const wchar_t* names[DOCK_COUNT] = {L"Следующий", L"Сцены", L"Источники", L"Переходы", L"Управление"};
+        static const wchar_t* names[DOCK_COUNT] = {L"Следующий", L"Сцены", L"Источники", L"Переходы", L"Управление", L"Звук"};
         for (int d = 0; d < DOCK_COUNT; ++d) AppendMenuW(pn, MF_STRING, ID_MENU_DOCK0 + d, names[d]);
         AppendMenuW(v, MF_POPUP, reinterpret_cast<UINT_PTR>(pn), L"Панели");
         AppendMenuW(v, MF_STRING, ID_MENU_DOCKRESET, L"Сбросить раскладку");
@@ -3745,12 +4194,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int nCmdShow) {
     SaveProject();
     ArmExitWatchdog(3000, L"остановка камеры и источников");  // 2,5 s for the stop below + a margin
     struct StopState {
-        std::atomic<bool> render{false}, inputs{false}, adb{false};
-        HANDLE ev[2] = {};
+        std::atomic<bool> render{false}, inputs{false}, adb{false}, audio{false};
+        HANDLE ev[3] = {};
     };
     auto st = std::make_shared<StopState>();
     st->ev[0] = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     st->ev[1] = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    st->ev[2] = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     std::thread([st] {
         RenderStop();  // the camera block is marked inactive: Zoom shows the «WVC не запущен» picture
         st->render = true;
@@ -3763,7 +4213,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int nCmdShow) {
         st->adb = true;
         SetEvent(st->ev[1]);
     }).detach();
-    const bool clean = WaitForMultipleObjects(2, st->ev, TRUE, 2500) == WAIT_OBJECT_0;
+    std::thread([st] {  // 0.16: «Звук в Zoom» worker
+        AudioShutdown(2000);
+        st->audio = true;
+        SetEvent(st->ev[2]);
+    }).detach();
+    const bool clean = WaitForMultipleObjects(3, st->ev, TRUE, 2500) == WAIT_OBJECT_0;
     if (g_frameFont) DeleteObject(g_frameFont);
     if (clean) {
         LogMsg(L"WVC закрыт (чистый выход)");
@@ -3772,6 +4227,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int nCmdShow) {
         if (!st->render) left += L" камера/рендер;";
         if (!st->inputs) left += L" источники (захват, веб-камера, телефон, видео);";
         if (!st->adb) left += L" adb;";
+        if (!st->audio) left += L" звук в Zoom;";
         LogErr(L"WVC закрыт принудительно: за 2,5 с не остановились:" + left);
     }
     // MFShutdown / WSACleanup / CoUninitialize are skipped on purpose: the process ends right now anyway, and they
