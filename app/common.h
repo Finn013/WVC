@@ -329,13 +329,23 @@ void CamCtlSet(const std::wstring& link, const CamCtlCfg& c);  // saved and appl
 CamCtlInfo CamCtlInfoFor(const std::wstring& link);
 struct CamMode {
     UINT32 w = 0, h = 0, num = 0, den = 1;
+    double fpsMin = 0;     // MF_MT_FRAME_RATE_RANGE_MIN / DirectShow MaxFrameInterval (0 = not given)
+    bool viaDs = false;    // reported only by DirectShow (IAMStreamConfig); WVC asks Media Foundation for this rate
     std::wstring fourcc;
     double Fps() const { return den ? static_cast<double>(num) / den : 0; }
     std::wstring Key() const;    // "1280x720@30.00/MJPG"
     std::wstring Label() const;  // "1280×720, 30 к/с, MJPG"
 };
-std::vector<CamMode> CamModesFor(const std::wstring& link);
-void WebcamRestart(const std::wstring& link);  // «Перезапустить камеру»: reopen the device (after Zoom & co.)  // seen when the camera was last opened
+std::vector<CamMode> CamModesFor(const std::wstring& link);  // seen when the camera was last opened
+// what the camera says about its frame rate (known once it has been opened)
+struct CamFpsInfo {
+    bool known = false;
+    double mfMax = 0;      // the fastest Media Foundation mode
+    double dsMax = 0;      // the fastest DirectShow mode (0 = not asked: MF already gives more than 30)
+    std::wstring best;     // label of the fastest (largest) mode
+};
+CamFpsInfo CamFpsFor(const std::wstring& link);
+void WebcamRestart(const std::wstring& link);  // «Перезапустить камеру»: reopen the device (after Zoom & co.)
 struct InputStats {
     bool exists = false;
     int status = 0, fpsX10 = 0, w = 0, h = 0;

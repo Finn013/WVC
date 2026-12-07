@@ -17,7 +17,7 @@ enum {
     P_IMAGE, P_IMAGE_BTN,
     P_ASPECT, P_FIT, P_CROP0, P_CROP0_UD, P_CROP1, P_CROP1_UD, P_CROP2, P_CROP2_UD, P_CROP3, P_CROP3_UD,
     P_ROT, P_MIRROR, P_ZOOM, P_ZOOM_UD, P_SHAPE, P_RADIUS, P_FEATHER, P_MASK, P_MASK_BTN, P_OPACITY, P_BORDER,
-    P_WINFRAME, P_CC_EXP, P_CC_EXPV, P_CC_BR, P_CC_BRV, P_CC_WB, P_CC_WBV, P_CC_NOTE, P_CC_MODE, P_CC_RGB, P_CC_STAT, P_CC_RESTART,
+    P_WINFRAME, P_CC_EXP, P_CC_EXPV, P_CC_BR, P_CC_BRV, P_CC_WB, P_CC_WBV, P_CC_NOTE, P_CC_MODE, P_CC_RGB, P_CC_STAT, P_CC_RESTART, P_CC_CAPS,
     P_LAST
 };
 const UINT_PTR kTimerProps = 7;
@@ -487,6 +487,21 @@ void UpdateLive() {
             if (g_streaming) t += L" · вывод " + std::to_wstring(g_fpsX10.load() / 10) + L" к/с";
         }
         SetCtlText(P(P_CC_STAT), t);
+        if (P(P_CC_CAPS)) {
+            // what the camera itself says about its frame rate (honest: the driver's numbers, not a promise)
+            const CamFpsInfo fi = CamFpsFor(g_ps->edit.camLink);
+            auto n = [](double f) { return std::to_wstring(static_cast<int>(std::lround(f))); };
+            std::wstring c;
+            if (!fi.known) c = L"Сколько кадров в секунду даёт камера, станет видно, когда она включится.";
+            else if (fi.mfMax > 30.5) c = L"Камера поддерживает до " + n(fi.mfMax) + L" к/с (" + fi.best + L").";
+            else if (fi.dsMax > 30.5)
+                c = L"Media Foundation показывает максимум " + n(fi.mfMax) + L" к/с, но драйвер (DirectShow) сообщает до " +
+                    n(fi.dsMax) + L" к/с — такие режимы помечены «(DirectShow)», WVC просит их у камеры.";
+            else
+                c = L"Камера сообщает максимум " + n((std::max)(fi.mfMax, fi.dsMax)) +
+                    L" к/с — больше её драйвер не даёт (проверьте порт USB 3.0 и отключите эффекты Windows Studio).";
+            SetCtlText(P(P_CC_CAPS), c);
+        }
     }
     if (g_ps->edit.type == IT_PHONE) {
         SetCtlText(P(P_PH_STATUS), PhoneStatus());
@@ -1027,14 +1042,15 @@ void BuildForm(PropsState& s) {
         keep(P_CC_NOTE, f.Hint(L"", 2));
         f.Header(L"Формат камеры");
         keep(P_CC_MODE, f.Combo(L"Режим:", P_CC_MODE, {}));
+        keep(P_CC_CAPS, f.Hint(L"", 2));
         keep(P_CC_RGB, f.Check(L"Совместимое преобразование цвета (RGB32, как в 0.12; медленнее)", P_CC_RGB));
         keep(P_CC_STAT, f.Row(L"Сейчас:", L"STATIC", L"", SS_LEFT, P_CC_STAT, 40));
         keep(P_CC_RESTART, f.Make(L"BUTTON", L"Перезапустить камеру", WS_TABSTOP | BS_PUSHBUTTON, P_CC_RESTART, f.cx, f.y, 200, 28));
         f.y += 34;
         f.Hint(L"«Авто» выбирает режим с частотой не ниже выбранной для камеры WVC (MJPG/NV12 при HD — быстрее YUY2). "
-               L"Список появляется, когда камера включится (например, при открытом предпросмотре). Сохраняется для этой "
-               L"камеры. Если в списке нет 60 к/с — их не даёт драйвер камеры (часто: порт USB 2.0 или эффекты Windows "
-               L"Studio). Камеру занял Zoom — выберите в Zoom «WVC Camera» и нажмите «Перезапустить камеру».", 4);
+               L"При выводе 60 к/с «Авто» берёт MJPG 1920×1080@60, затем 1280×720@60. Список появляется, когда камера "
+               L"включится (например, при открытом предпросмотре). Выбор сохраняется для этой камеры. Полный список режимов "
+               L"драйвера — в журнале. Камеру занял Zoom — выберите в Zoom «WVC Camera» и нажмите «Перезапустить камеру».", 4);
         break;
     case IT_MEDIA: {
         f.Header(L"Медиафайлы (картинки, GIF, видео без звука)");

@@ -1,6 +1,9 @@
 // WVC: live inputs shared by key — webcams (Media Foundation), media players (pictures / GIF / video),
 // phones (WVC Phone over Wi-Fi or a USB cable via adb; JPEG or H.264). See docs/PHONE-PROTOCOL.md.
 #include "common.h"
+#include <dshow.h>
+#include <dvdmedia.h>  // VIDEOINFOHEADER2
+// dshow.h: IAMStreamConfig: the driver's own list of modes when Media Foundation shows only 30 к/с
 
 bool g_wsaOk = false;
 HWND g_notify = nullptr;
@@ -301,13 +304,136 @@ std::wstring CamMode::Label() const {
         swprintf(b, 100, L"%u×%u, %d к/с, %ls", w, h, static_cast<int>(std::lround(f)), fourcc.c_str());
     else
         swprintf(b, 100, L"%u×%u, %.2f к/с, %ls", w, h, f, fourcc.c_str());
-    return b;
+    return viaDs ? std::wstring(b) + L" (DirectShow)" : std::wstring(b);
 }
 
 std::vector<CamMode> CamModesFor(const std::wstring& link) {
     std::lock_guard<std::mutex> lk(g_modesMx);
     auto it = g_modes.find(link);
     return it == g_modes.end() ? std::vector<CamMode>() : it->second;
+}
+
+static std::map<std::wstring, CamFpsInfo> g_fpsInfo;   // under g_modesMx
+static std::map<std::wstring, std::vector<CamMode>> g_dsModes;  // asked once per device and run
+static std::map<std::wstring, bool> g_modesLogged;              // the raw list goes to the log once per device and run
+
+CamFpsInfo CamFpsFor(const std::wstring& link) {
+    std::lock_guard<std::mutex> lk(g_modesMx);
+    auto it = g_fpsInfo.find(link);
+    return it == g_fpsInfo.end() ? CamFpsInfo() : it->second;
+}
+
+static std::wstring FpsText(double f) {
+    wchar_t b[32];
+    if (std::fabs(f - std::round(f)) < 0.05) swprintf(b, 32, L"%d", static_cast<int>(std::lround(f)));
+    else swprintf(b, 32, L"%.2f", f);
+    return b;
+}
+
+// one line of the raw list: "MJPG 1920×1080 60 к/с (диапазон 5–60)"
+static std::wstring RawModeText(const CamMode& m) {
+    std::wstring t = m.fourcc + L" " + std::to_wstring(m.w) + L"×" + std::to_wstring(m.h) + L" " + FpsText(m.Fps()) + L" к/с";
+    if (m.fpsMin > 0 && std::fabs(m.fpsMin - m.Fps()) > 0.05) t += L" (диапазон " + FpsText(m.fpsMin) + L"–" + FpsText(m.Fps()) + L")";
+    return t;
+}
+
+static void FreeAmType(AM_MEDIA_TYPE* mt) {
+    if (!mt) return;
+    if (mt->cbFormat && mt->pbFormat) CoTaskMemFree(mt->pbFormat);
+    if (mt->pUnk) mt->pUnk->Release();
+    CoTaskMemFree(mt);
+}
+
+static std::wstring DsFourcc(const GUID& g) {
+    if (g == MEDIASUBTYPE_RGB24) return L"RGB24";
+    if (g == MEDIASUBTYPE_RGB32) return L"RGB32";
+    return FourccOf(g);  // FOURCC subtypes have the same GUID layout in DirectShow and Media Foundation
+}
+
+// DirectShow's view of the same device (matched by its DevicePath = the Media Foundation symbolic link):
+// IAMStreamConfig::GetStreamCaps, VIDEO_STREAM_CONFIG_CAPS.MinFrameInterval = the fastest rate of a format
+static std::vector<CamMode> DsProbe(const std::wstring& link) {
+    std::vector<CamMode> out;
+    ICreateDevEnum* de = nullptr;
+    IEnumMoniker* em = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_SystemDeviceEnum, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&de)))) return out;
+    if (de->CreateClassEnumerator(CLSID_VideoInputDeviceCategory, &em, 0) != S_OK || !em) {
+        de->Release();
+        return out;
+    }
+    IMoniker* mk = nullptr;
+    bool found = false;
+    while (!found && em->Next(1, &mk, nullptr) == S_OK) {
+        IPropertyBag* bag = nullptr;
+        if (SUCCEEDED(mk->BindToStorage(nullptr, nullptr, IID_PPV_ARGS(&bag)))) {
+            VARIANT v;
+            VariantInit(&v);
+            if (SUCCEEDED(bag->Read(L"DevicePath", &v, nullptr)) && v.vt == VT_BSTR && v.bstrVal &&
+                _wcsicmp(v.bstrVal, link.c_str()) == 0) {
+                found = true;
+                IBaseFilter* flt = nullptr;
+                if (SUCCEEDED(mk->BindToObject(nullptr, nullptr, IID_PPV_ARGS(&flt))) && flt) {
+                    IEnumPins* ep = nullptr;
+                    if (SUCCEEDED(flt->EnumPins(&ep)) && ep) {
+                        IPin* pin = nullptr;
+                        bool done = false;
+                        while (!done && ep->Next(1, &pin, nullptr) == S_OK) {
+                            PIN_DIRECTION dir = PINDIR_INPUT;
+                            pin->QueryDirection(&dir);
+                            IAMStreamConfig* sc = nullptr;
+                            if (dir == PINDIR_OUTPUT && SUCCEEDED(pin->QueryInterface(IID_PPV_ARGS(&sc))) && sc) {
+                                int n = 0, sz = 0;
+                                if (SUCCEEDED(sc->GetNumberOfCapabilities(&n, &sz)) && sz == sizeof(VIDEO_STREAM_CONFIG_CAPS)) {
+                                    done = true;  // the first output pin with formats = the capture pin
+                                    for (int i = 0; i < n && i < 512; ++i) {
+                                        AM_MEDIA_TYPE* mt = nullptr;
+                                        VIDEO_STREAM_CONFIG_CAPS caps{};
+                                        if (FAILED(sc->GetStreamCaps(i, &mt, reinterpret_cast<BYTE*>(&caps))) || !mt) continue;
+                                        CamMode m;
+                                        m.viaDs = true;
+                                        m.fourcc = DsFourcc(mt->subtype);
+                                        if (mt->formattype == FORMAT_VideoInfo && mt->pbFormat && mt->cbFormat >= sizeof(VIDEOINFOHEADER)) {
+                                            const auto* vi = reinterpret_cast<const VIDEOINFOHEADER*>(mt->pbFormat);
+                                            m.w = static_cast<UINT32>(vi->bmiHeader.biWidth);
+                                            m.h = static_cast<UINT32>(std::labs(vi->bmiHeader.biHeight));
+                                        } else if (mt->formattype == FORMAT_VideoInfo2 && mt->pbFormat &&
+                                                   mt->cbFormat >= sizeof(VIDEOINFOHEADER2)) {
+                                            const auto* vi = reinterpret_cast<const VIDEOINFOHEADER2*>(mt->pbFormat);
+                                            m.w = static_cast<UINT32>(vi->bmiHeader.biWidth);
+                                            m.h = static_cast<UINT32>(std::labs(vi->bmiHeader.biHeight));
+                                        }
+                                        if (!m.w || !m.h) {
+                                            m.w = static_cast<UINT32>((std::max)(0L, caps.MaxOutputSize.cx));
+                                            m.h = static_cast<UINT32>((std::max)(0L, caps.MaxOutputSize.cy));
+                                        }
+                                        // 100-ns units: MinFrameInterval = the highest rate
+                                        if (caps.MinFrameInterval > 0) {
+                                            const double f = 1e7 / static_cast<double>(caps.MinFrameInterval);
+                                            m.num = static_cast<UINT32>(std::lround(f * 1000));
+                                            m.den = 1000;
+                                        }
+                                        if (caps.MaxFrameInterval > 0) m.fpsMin = 1e7 / static_cast<double>(caps.MaxFrameInterval);
+                                        FreeAmType(mt);
+                                        if (m.w && m.h && m.num) out.push_back(m);
+                                    }
+                                }
+                                sc->Release();
+                            }
+                            pin->Release();
+                        }
+                        ep->Release();
+                    }
+                    flt->Release();
+                }
+            }
+            VariantClear(&v);
+            bag->Release();
+        }
+        mk->Release();
+    }
+    em->Release();
+    de->Release();
+    return out;
 }
 
 static void CamWanted(const std::wstring& link, std::wstring* mode, bool* rgb) {
@@ -407,6 +533,7 @@ struct WebcamInput : Input {
         bool wantRgb = false;
         CamWanted(link, &wantMode, &wantRgb);
         CamMode chosen;
+        UINT32 chosenRate[2] = {0, 1};  // MF_MT_FRAME_RATE the camera accepted
         int result = 0;
         const int autoFps = g_outFps > 0 ? g_outFps : 30;
         do {
@@ -430,46 +557,120 @@ struct WebcamInput : Input {
             ra->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);
             ra->SetUINT32(kLowLatencyAttr, TRUE);
             if (FAILED(MFCreateSourceReaderFromMediaSource(src, ra, &rd))) break;
-            // native formats
+            // native formats: every type of every video stream (MJPG, NV12, YUY2, all sizes and rates). A type
+            // with the same size but another rate is its own mode (the key holds the rate).
             std::vector<CamMode> modes;
             std::vector<DWORD> idx, sidx;
             // some cameras put their fast (60 к/с) formats on a second video stream: read them all
             for (DWORD sn = 0; sn < 8; ++sn) {
-            BOOL selDummy = FALSE;
-            if (FAILED(rd->GetStreamSelection(sn, &selDummy))) break;
-            for (DWORD i = 0;; ++i) {
-                IMFMediaType* t = nullptr;
-                if (FAILED(rd->GetNativeMediaType(sn, i, &t))) break;
-                GUID major{};
-                t->GetGUID(MF_MT_MAJOR_TYPE, &major);
-                if (major != MFMediaType_Video) {
+                BOOL selDummy = FALSE;
+                if (FAILED(rd->GetStreamSelection(sn, &selDummy))) break;
+                for (DWORD i = 0;; ++i) {
+                    IMFMediaType* t = nullptr;
+                    if (FAILED(rd->GetNativeMediaType(sn, i, &t))) break;
+                    GUID major{};
+                    t->GetGUID(MF_MT_MAJOR_TYPE, &major);
+                    if (major != MFMediaType_Video) {
+                        t->Release();
+                        break;
+                    }
+                    CamMode m;
+                    GUID sub{};
+                    t->GetGUID(MF_MT_SUBTYPE, &sub);
+                    MFGetAttributeSize(t, MF_MT_FRAME_SIZE, &m.w, &m.h);
+                    MFGetAttributeRatio(t, MF_MT_FRAME_RATE, &m.num, &m.den);
+                    UINT32 mn = 0, md = 1;
+                    // a range: the mode is its maximum (set as MF_MT_FRAME_RATE when chosen)
+                    if (SUCCEEDED(MFGetAttributeRatio(t, MF_MT_FRAME_RATE_RANGE_MAX, &mn, &md)) && md &&
+                        static_cast<double>(mn) / md > m.Fps()) {
+                        m.num = mn;
+                        m.den = md;
+                    }
+                    mn = 0;
+                    md = 1;
+                    if (SUCCEEDED(MFGetAttributeRatio(t, MF_MT_FRAME_RATE_RANGE_MIN, &mn, &md)) && md && mn)
+                        m.fpsMin = static_cast<double>(mn) / md;
+                    m.fourcc = FourccOf(sub);
                     t->Release();
-                    break;
+                    if (!m.w || !m.h) continue;
+                    modes.push_back(m);
+                    idx.push_back(i);
+                    sidx.push_back(sn);
                 }
-                CamMode m;
-                GUID sub{};
-                t->GetGUID(MF_MT_SUBTYPE, &sub);
-                MFGetAttributeSize(t, MF_MT_FRAME_SIZE, &m.w, &m.h);
-                MFGetAttributeRatio(t, MF_MT_FRAME_RATE, &m.num, &m.den);
-                UINT32 mn = 0, md = 1;
-                if (SUCCEEDED(MFGetAttributeRatio(t, MF_MT_FRAME_RATE_RANGE_MAX, &mn, &md)) && md &&
-                    static_cast<double>(mn) / md > m.Fps()) {
-                    m.num = mn;
-                    m.den = md;
+            }
+            double mfTop = 0;
+            for (const auto& m : modes) mfTop = (std::max)(mfTop, m.Fps());
+            // Media Foundation shows no more than 30: ask DirectShow (the driver's own list), once per device and run
+            std::vector<CamMode> ds;
+            bool dsAsked = false;
+            if (!modes.empty() && mfTop < 30.5) {
+                bool have = false;
+                {
+                    std::lock_guard<std::mutex> lk(g_modesMx);
+                    auto it = g_dsModes.find(link);
+                    if (it != g_dsModes.end()) {
+                        have = true;
+                        ds = it->second;
+                    }
                 }
-                m.fourcc = FourccOf(sub);
-                t->Release();
-                if (!m.w || !m.h) continue;
-                modes.push_back(m);
-                idx.push_back(i);
-                sidx.push_back(sn);
+                if (!have) {
+                    ds = DsProbe(link);
+                    std::lock_guard<std::mutex> lk(g_modesMx);
+                    g_dsModes[link] = ds;
+                }
+                dsAsked = true;
             }
+            double dsTop = 0;
+            for (const auto& m : ds) dsTop = (std::max)(dsTop, m.Fps());
+            // a faster DirectShow mode becomes a candidate: the same MF type asked for the DirectShow rate
+            const size_t mfCount = modes.size();
+            for (const auto& d : ds) {
+                if (d.Fps() < 30.5) continue;
+                bool dup = false;
+                int base = -1;
+                for (size_t i = 0; i < mfCount; ++i) {
+                    const CamMode& m = modes[i];
+                    if (m.w != d.w || m.h != d.h || m.fourcc != d.fourcc) continue;
+                    if (std::fabs(m.Fps() - d.Fps()) < 0.5) dup = true;
+                    if (base < 0 || m.Fps() > modes[static_cast<size_t>(base)].Fps()) base = static_cast<int>(i);
+                }
+                for (size_t i = mfCount; i < modes.size(); ++i) dup = dup || modes[i].Key() == d.Key();
+                if (dup || base < 0) continue;
+                modes.push_back(d);
+                idx.push_back(idx[static_cast<size_t>(base)]);
+                sidx.push_back(sidx[static_cast<size_t>(base)]);
             }
-            if (round == 0 && !modes.empty()) {  // what the driver really offers: the answer to «где 60 к/с?»
-                double top = 0;
-                for (const auto& m : modes) top = (std::max)(top, m.Fps());
-                LogMsg(L"Веб-камера: драйвер даёт " + std::to_wstring(modes.size()) + L" режимов, максимум " +
-                       std::to_wstring(static_cast<int>(std::lround(top))) + L" к/с");
+            if (!modes.empty()) {
+                bool logged = false;
+                {
+                    std::lock_guard<std::mutex> lk(g_modesMx);
+                    logged = g_modesLogged[link];
+                    g_modesLogged[link] = true;
+                }
+                // what the driver really offers: the answer to «где 60 к/с?»
+                if (!logged) {
+                    LogMsg(L"Веб-камера: драйвер даёт " + std::to_wstring(mfCount) + L" режимов (Media Foundation), максимум " +
+                           FpsText(mfTop) + L" к/с:");
+                    for (size_t i = 0; i < mfCount; ++i)
+                        LogMsg(L"  MF поток " + std::to_wstring(sidx[i]) + L" #" + std::to_wstring(idx[i]) + L": " + RawModeText(modes[i]));
+                    if (dsAsked) {
+                        LogMsg(L"Веб-камера: DirectShow даёт " + std::to_wstring(ds.size()) + L" режимов, максимум " + FpsText(dsTop) +
+                               L" к/с" + (ds.empty() ? L" (устройство не найдено или список пуст)" : L":"));
+                        for (const auto& d : ds) LogMsg(L"  DS: " + RawModeText(d));
+                    }
+                }
+                CamFpsInfo fi;
+                fi.known = true;
+                fi.mfMax = mfTop;
+                fi.dsMax = dsTop;
+                const CamMode* top = nullptr;
+                for (const auto& m : modes)
+                    if (!top || m.Fps() > top->Fps() + 0.5 ||
+                        (std::fabs(m.Fps() - top->Fps()) <= 0.5 && m.w * m.h > top->w * top->h))
+                        top = &m;
+                if (top) fi.best = top->Label();
+                std::lock_guard<std::mutex> lk(g_modesMx);
+                g_fpsInfo[link] = fi;
             }
             {
                 // the list for «Свойства» (unique by key, sorted: bigger first, then faster)
@@ -491,12 +692,31 @@ struct WebcamInput : Input {
             if (!wantMode.empty())
                 for (size_t i = 0; i < modes.size() && best < 0; ++i)
                     if (modes[i].Key() == wantMode) best = static_cast<int>(i);
+            if (best < 0 && autoFps >= 50) {
+                // «Авто» for a 60 к/с output: MJPG 1920×1080 at 60 first, then 1280×720 at 60 (MJPG, NV12, YUY2)
+                struct Pref {
+                    UINT32 w, h;
+                    const wchar_t* fcc;
+                };
+                const Pref prefs[] = {{1920, 1080, L"MJPG"}, {1280, 720, L"MJPG"}, {1280, 720, L"NV12"}, {1280, 720, L"YUY2"}};
+                for (const Pref& pr : prefs) {
+                    for (int pass = 0; pass < 2 && best < 0; ++pass)  // Media Foundation modes before DirectShow ones
+                        for (size_t i = 0; i < modes.size(); ++i) {
+                            const CamMode& m = modes[i];
+                            if (m.viaDs != (pass == 1) || m.w != pr.w || m.h != pr.h || m.fourcc != pr.fcc) continue;
+                            if (m.Fps() + 0.5 < autoFps) continue;
+                            if (best < 0 || std::fabs(m.Fps() - autoFps) < std::fabs(modes[static_cast<size_t>(best)].Fps() - autoFps))
+                                best = static_cast<int>(i);
+                        }
+                    if (best >= 0) break;
+                }
+            }
             if (best < 0) {
                 const int wantFps = autoFps;
                 const int targetH = std::clamp(g_outH > 0 ? (std::min)(g_outH, g_outW) : 1080, 480, 1080);
                 double bs = 1e300;
                 for (size_t i = 0; i < modes.size(); ++i) {
-                    const double sc = Score(modes[i], wantFps, targetH);
+                    const double sc = Score(modes[i], wantFps, targetH) + (modes[i].viaDs ? 100 : 0);
                     if (sc < bs) {
                         bs = sc;
                         best = static_cast<int>(i);
@@ -504,21 +724,59 @@ struct WebcamInput : Input {
                 }
                 if (!wantMode.empty() && round == 0) LogMsg(L"Веб-камера: выбранного режима " + wantMode + L" больше нет — выбираю сам");
             }
-            if (best >= 0) {
-                chosen = modes[static_cast<size_t>(best)];
-                stream = sidx[static_cast<size_t>(best)];
+            // the chosen native type with MF_MT_FRAME_RATE = the mode's rate (the maximum of a range)
+            auto apply = [&](int i) -> bool {
+                const CamMode& m = modes[static_cast<size_t>(i)];
+                const DWORD sn = sidx[static_cast<size_t>(i)];
                 rd->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE);
-                rd->SetStreamSelection(stream, TRUE);
+                rd->SetStreamSelection(sn, TRUE);
                 IMFMediaType* t = nullptr;
-                if (SUCCEEDED(rd->GetNativeMediaType(stream, idx[static_cast<size_t>(best)], &t))) {
-                    if (chosen.num && (chosen.num != 0)) MFSetAttributeRatio(t, MF_MT_FRAME_RATE, chosen.num, chosen.den);
-                    if (FAILED(rd->SetCurrentMediaType(stream, nullptr, t))) {
-                        LogErr(L"Веб-камера не приняла режим " + chosen.Label());
+                if (FAILED(rd->GetNativeMediaType(sn, idx[static_cast<size_t>(i)], &t))) return false;
+                if (m.num) MFSetAttributeRatio(t, MF_MT_FRAME_RATE, m.num, m.den);
+                const HRESULT hr = rd->SetCurrentMediaType(sn, nullptr, t);
+                t->Release();
+                if (FAILED(hr)) {
+                    LogErr(L"Веб-камера не приняла режим " + m.Label() + L" (" + HrText(hr) + L")");
+                    return false;
+                }
+                stream = sn;
+                chosen = m;
+                IMFMediaType* c = nullptr;  // what the camera now runs at
+                if (SUCCEEDED(rd->GetCurrentMediaType(sn, &c))) {
+                    UINT32 n = 0, d = 1;
+                    if (SUCCEEDED(MFGetAttributeRatio(c, MF_MT_FRAME_RATE, &n, &d)) && d && n) {
+                        if (std::fabs(static_cast<double>(n) / d - m.Fps()) > 0.5)
+                            LogMsg(L"Веб-камера: просили " + FpsText(m.Fps()) + L" к/с, камера выставила " +
+                                   FpsText(static_cast<double>(n) / d));
+                        chosenRate[0] = n;
+                        chosenRate[1] = d;
                     }
-                    t->Release();
+                    c->Release();
+                }
+                return true;
+            };
+            if (best >= 0 && !apply(best)) {
+                // a DirectShow rate or a remembered mode the camera refused: the best Media Foundation mode instead
+                const int targetH = std::clamp(g_outH > 0 ? (std::min)(g_outH, g_outW) : 1080, 480, 1080);
+                int alt = -1;
+                double bs = 1e300;
+                for (size_t i = 0; i < mfCount; ++i) {
+                    if (static_cast<int>(i) == best) continue;
+                    const double sc = Score(modes[i], autoFps, targetH);
+                    if (sc < bs) {
+                        bs = sc;
+                        alt = static_cast<int>(i);
+                    }
+                }
+                if (alt < 0 || !apply(alt)) {  // as before 0.15b: read whatever the camera runs
+                    chosen = modes[static_cast<size_t>(best)];
+                    stream = sidx[static_cast<size_t>(best)];
+                    rd->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE);
+                    rd->SetStreamSelection(stream, TRUE);
                 }
             }
-            // output: the native YUV as is (no conversion by Media Foundation) or NV12 from MJPG; RGB32 = old way
+            // output: the native YUV as is (no conversion by Media Foundation) or NV12 from MJPG (the Media
+            // Foundation decoder inside the reader, same rate); RGB32 = old way
             std::vector<GUID> outs;
             if (wantRgb) outs = {MFVideoFormat_RGB32};
             else if (chosen.fourcc == L"YUY2") outs = {MFVideoFormat_YUY2, MFVideoFormat_NV12, MFVideoFormat_RGB32};
@@ -526,19 +784,19 @@ struct WebcamInput : Input {
             if (FAILED(MFCreateMediaType(&outType))) break;
             bool set = false;
             for (const GUID& g : outs) {
-                outType->DeleteAllItems();
-                outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-                outType->SetGUID(MF_MT_SUBTYPE, g);
-                if (chosen.w && chosen.h) MFSetAttributeSize(outType, MF_MT_FRAME_SIZE, chosen.w, chosen.h);
-                if (SUCCEEDED(rd->SetCurrentMediaType(stream, nullptr, outType))) {
-                    set = true;
-                    break;
+                // with the size and the camera's rate (so the decoder / processor never halves it), then looser
+                for (int k = 0; k < 3 && !set; ++k) {
+                    outType->DeleteAllItems();
+                    outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+                    outType->SetGUID(MF_MT_SUBTYPE, g);
+                    if (k < 2 && chosen.w && chosen.h) MFSetAttributeSize(outType, MF_MT_FRAME_SIZE, chosen.w, chosen.h);
+                    if (k == 0) {
+                        if (!chosenRate[0]) continue;
+                        MFSetAttributeRatio(outType, MF_MT_FRAME_RATE, chosenRate[0], chosenRate[1]);
+                    }
+                    set = SUCCEEDED(rd->SetCurrentMediaType(stream, nullptr, outType));
                 }
-                outType->DeleteItem(MF_MT_FRAME_SIZE);
-                if (SUCCEEDED(rd->SetCurrentMediaType(stream, nullptr, outType))) {
-                    set = true;
-                    break;
-                }
+                if (set) break;
             }
             if (!set) break;
             if (FAILED(rd->GetCurrentMediaType(stream, &cur))) break;
@@ -554,6 +812,8 @@ struct WebcamInput : Input {
             LogMsg(L"Веб-камера открыта: " + chosen.Label() + L" → " + outName + L", кадр " + std::to_wstring(fw) + L"×" +
                    std::to_wstring(fh) + (wantMode.empty() ? L" (режим выбран автоматически)" : L" (режим из свойств)"));
             ULONGLONG lastPoll = GetTickCount64();
+            const ULONGLONG openedAt = lastPoll;
+            bool fpsLogged = false;
             while (!stop) {
                 const ULONGLONG now = GetTickCount64();
                 if (now - lastPoll >= 250) {
@@ -592,6 +852,12 @@ struct WebcamInput : Input {
                 if (!sample) continue;
                 Convert(sample, fw, fh, defStride, outSub, bt709, full);
                 sample->Release();
+                if (!fpsLogged && GetTickCount64() - openedAt >= 4000) {  // measured, not what the driver promised
+                    fpsLogged = true;
+                    wchar_t b[120];
+                    swprintf(b, 120, L"Веб-камера: реально %.1f к/с (режим %ls к/с)", FpsX10() / 10.0, FpsText(chosen.Fps()).c_str());
+                    LogMsg(b);
+                }
             }
         }
         SafeRelease(cur);
