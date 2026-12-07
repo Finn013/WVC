@@ -3,7 +3,7 @@
 // WVC Camera DLL: the icon drawn on the placeholder frame while WVC is closed
 1 ICON "wvc.ico"
 
-// WVC 0.14: the version WVC checks against the registered camera (keep in step with app/common.h WVC_VERSION)
+// WVC 0.14+: the version WVC checks against the registered camera (keep in step with app/common.h WVC_VERSION)
 VS_VERSION_INFO VERSIONINFO
  FILEVERSION 0,15,0,0
  PRODUCTVERSION 0,15,0,0

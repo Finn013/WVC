@@ -1234,6 +1234,8 @@ static PFN_scCreateCamera pCreate = nullptr;
 static PFN_scDeleteCamera pDelete = nullptr;
 static PFN_scSendFrame pSend = nullptr;
 static PFN_scSendFrame pSendNow = nullptr;  // WVCCam 0.13+: no pacing inside (the output follows a camera)
+typedef bool(__cdecl* PFN_scGetReaderInfo)(scCamera, unsigned*, unsigned*, unsigned*, bool*);
+static PFN_scGetReaderInfo pReaderInfo = nullptr;  // WVCCam 0.15+
 static scCamera g_cam = nullptr;
 static std::thread g_renderTh;
 static std::atomic<bool> g_renderQuit{false};
@@ -1249,12 +1251,31 @@ bool LoadCameraDll() {
     pDelete = reinterpret_cast<PFN_scDeleteCamera>(GetProcAddress(g_camDll, "scDeleteCamera"));
     pSend = reinterpret_cast<PFN_scSendFrame>(GetProcAddress(g_camDll, "scSendFrame"));
     pSendNow = reinterpret_cast<PFN_scSendFrame>(GetProcAddress(g_camDll, "scSendFrameNow"));
+    pReaderInfo = reinterpret_cast<PFN_scGetReaderInfo>(GetProcAddress(g_camDll, "scGetReaderInfo"));
     if (!pCreate || !pDelete || !pSend) {
         FreeLibrary(g_camDll);
         g_camDll = nullptr;
         return false;
     }
     return true;
+}
+
+// 0.15: called on the UI thread (the camera handle is created / deleted there or only set by the render thread)
+CamReaderInfo CameraReaderInfo() {
+    CamReaderInfo r;
+    scCamera c = g_cam;
+    if (!pReaderInfo || !c) return r;
+    unsigned age = 0xFFFFFFFFu, ver = 0, gen = 0;
+    bool conn = false;
+    if (!pReaderInfo(c, &age, &ver, &gen, &conn)) return r;
+    r.known = true;
+    r.msSinceRead = age;
+    r.readerVersion = ver;
+    r.generation = gen;
+    r.connected = conn;
+    r.reading = age <= 1500;
+    r.oldReader = conn && !r.reading && age == 0xFFFFFFFFu;
+    return r;
 }
 
 // a smaller copy for the UI (keeps the picture's proportions inside the wanted size)

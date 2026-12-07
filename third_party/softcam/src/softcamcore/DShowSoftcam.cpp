@@ -718,6 +718,14 @@ HRESULT SoftcamStream::FillBuffer(IMediaSample *pms)
         bool sent = false;
         if (auto fb = getParent()->getFrameBuffer())
         {
+            // WVC 0.15: WVC restarted its camera (new generation) or the counter went back — start over with the
+            // next frame instead of waiting for a counter value that will not come
+            const uint32_t gen = fb->generation();
+            if (gen != m_generation || fb->frameCounter() < m_frame_counter)
+            {
+                m_generation = gen;
+                m_frame_counter = 0;
+            }
             bool active = fb->waitForNewFrame(m_frame_counter);
             if (active)
             {
@@ -729,6 +737,7 @@ HRESULT SoftcamStream::FillBuffer(IMediaSample *pms)
                 // WVC closed or restarted its camera: let the block go and show the placeholder until it is back
                 getParent()->releaseFrameBuffer();
                 m_frame_counter = 0;
+                m_generation = 0;
             }
         }
         if (!sent)
@@ -997,6 +1006,7 @@ HRESULT SoftcamStream::OnThreadDestroy()
     // WVC 0.14: the stream stopped — do not keep WVC's shared memory block
     getParent()->releaseFrameBuffer();
     m_frame_counter = 0;
+    m_generation = 0;
     return NOERROR;
 }
 

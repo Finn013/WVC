@@ -26,9 +26,29 @@ struct FrameBuffer::Header
     uint8_t     m_watchdog_sender_heartbeat;
     uint8_t     m_watchdog_receiver_heartbeat;
     uint64_t    m_frame_counter;
+    // WVC 0.15: appended fields. Valid only when m_image_offset >= sizeof(Header) and m_ext_magic == kExtMagic
+    // (a block made by an older sender has m_image_offset == 24 and none of these). Older receivers find the image
+    // through m_image_offset, so they keep working with the longer header.
+    uint32_t    m_ext_magic;
+    uint32_t    m_generation;            // changes every time a sender (re)creates the camera
+    uint64_t    m_last_read_ms;          // GetTickCount64 when a receiver (the DLL in Zoom etc.) last copied a frame
+    uint32_t    m_reader_version;        // version of that receiver, e.g. 1500 = 0.15.0
+    uint32_t    m_reserved;
 
     uint8_t*    imageData();
+    bool        hasExt() const;
 };
+
+static_assert(sizeof(FrameBuffer::Header) == 48, "shared memory header layout");
+
+const uint32_t kExtMagic = 0x31435657;   // "WVC1"
+const uint32_t kReaderVersion = 1500;    // 0.15.0
+
+
+bool FrameBuffer::Header::hasExt() const
+{
+    return m_image_offset >= sizeof(Header) && m_ext_magic == kExtMagic;
+}
 
 
 uint8_t* FrameBuffer::Header::imageData()
@@ -92,6 +112,11 @@ FrameBuffer FrameBuffer::create(
 
         auto frame = fb.header();
         const uint64_t old_counter = existed ? frame->m_frame_counter : 0;
+        // a new generation every time; a fresh block starts from the clock so it differs from any earlier one
+        const uint32_t old_gen = (existed && frame->hasExt()) ? frame->m_generation : 0;
+        const uint32_t new_gen = old_gen ? old_gen + 1 : ((uint32_t)GetTickCount() | 1u);
+        const uint64_t old_read = (existed && frame->hasExt()) ? frame->m_last_read_ms : 0;
+        const uint32_t old_reader = (existed && frame->hasExt()) ? frame->m_reader_version : 0;
         frame->m_image_offset = sizeof(Header);
         frame->m_width = (uint16_t)width;
         frame->m_height = (uint16_t)height;
@@ -105,6 +130,11 @@ FrameBuffer FrameBuffer::create(
         }
         // keep counting up on a takeover, so a waiting receiver sees the next frame as new
         frame->m_frame_counter = old_counter;
+        frame->m_ext_magic = kExtMagic;
+        frame->m_generation = new_gen;
+        frame->m_last_read_ms = old_read;
+        frame->m_reader_version = old_reader;
+        frame->m_reserved = 0;
         std::memset(frame->imageData(), 0, (std::size_t)3 * width * height);
 
         auto mutex = fb.m_mutex;
@@ -259,6 +289,29 @@ bool FrameBuffer::connected() const
     return false;
 }
 
+uint32_t FrameBuffer::generation() const
+{
+    std::lock_guard<NamedMutex> lock(m_mutex);
+    return (m_shmem && header()->hasExt()) ? header()->m_generation : 0;
+}
+
+bool FrameBuffer::readerInfo(uint32_t* out_ms_since_read, uint32_t* out_reader_version) const
+{
+    *out_ms_since_read = 0xFFFFFFFFu;
+    *out_reader_version = 0;
+    std::lock_guard<NamedMutex> lock(m_mutex);
+    if (!m_shmem || !header()->hasExt()) return false;
+    const uint64_t t = header()->m_last_read_ms;
+    if (t)
+    {
+        const uint64_t now = GetTickCount64();
+        const uint64_t age = now >= t ? now - t : 0;
+        *out_ms_since_read = age > 0xFFFFFFF0ull ? 0xFFFFFFF0u : (uint32_t)age;
+    }
+    *out_reader_version = header()->m_reader_version;
+    return true;
+}
+
 void FrameBuffer::deactivate()
 {
     if (!m_shmem) return;
@@ -329,6 +382,12 @@ void FrameBuffer::transferToDIBRect(void* image_bits, int dstride, int rows,
     }
     std::lock_guard<NamedMutex> lock(m_mutex);
     auto frame = header();
+    if (frame->hasExt())
+    {
+        // WVC 0.15: tell the sender that an application really reads the camera
+        frame->m_last_read_ms = GetTickCount64();
+        frame->m_reader_version = kReaderVersion;
+    }
     const int sw = frame->m_width, sh = frame->m_height;
     if (sw <= 0 || sh <= 0 || (uint64_t)m_shmem.size() < (uint64_t)frame->m_image_offset + 3ull * sw * sh)
     {

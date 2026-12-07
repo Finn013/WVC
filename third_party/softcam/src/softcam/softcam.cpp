@@ -183,6 +183,15 @@ extern "C" bool     scWaitForConnection(scCamera camera, float timeout)
     return softcam::sender::WaitForConnection(camera, timeout);
 }
 
+// WVC 0.15: milliseconds since an application last read a frame (0xFFFFFFFF: never / older DLL in that application),
+// the version of the reading DLL (1500 = 0.15.0, 0 = unknown / older), the camera generation, and whether any receiver
+// is attached. Returns false when `camera` is not the current camera.
+extern "C" bool     scGetReaderInfo(scCamera camera, unsigned* ms_since_read, unsigned* reader_version,
+                                    unsigned* generation, bool* connected)
+{
+    return softcam::sender::GetReaderInfo(camera, ms_since_read, reader_version, generation, connected);
+}
+
 extern "C" bool     scIsConnected(scCamera camera)
 {
     return softcam::sender::IsConnected(camera);

@@ -10,3 +10,4 @@ EXPORTS
             scSendFrameNow
             scWaitForConnection
             scIsConnected
+            scGetReaderInfo

@@ -122,6 +122,21 @@ bool            WaitForConnection(CameraHandle camera, float timeout)
     return false;
 }
 
+// WVC 0.15: is an application reading the camera (from the time stamp the receiving DLL writes)
+bool            GetReaderInfo(CameraHandle camera, unsigned* ms_since_read, unsigned* reader_version,
+                              unsigned* generation, bool* connected)
+{
+    Camera* target = static_cast<Camera*>(camera);
+    if (!target || s_camera.load() != target) return false;
+    uint32_t age = 0xFFFFFFFFu, ver = 0;
+    target->m_frame_buffer.readerInfo(&age, &ver);
+    if (ms_since_read) *ms_since_read = age;
+    if (reader_version) *reader_version = ver;
+    if (generation) *generation = target->m_frame_buffer.generation();
+    if (connected) *connected = target->m_frame_buffer.connected();
+    return true;
+}
+
 bool            IsConnected(CameraHandle camera)
 {
     Camera* target = static_cast<Camera*>(camera);

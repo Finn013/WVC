@@ -111,6 +111,7 @@ class SoftcamStream : public CSourceStream, public IKsPropertySet, public IAMStr
 
 private:
     uint64_t    m_frame_counter = 0;
+    uint32_t    m_generation = 0;               // WVC 0.15: the sender's camera generation last seen
     std::unique_ptr<uint8_t[]>  m_screenshot;   // WVC: the placeholder frame (DIB rw x rh), built when first needed
     int         m_ph_w = 0;
     int         m_ph_h = 0;

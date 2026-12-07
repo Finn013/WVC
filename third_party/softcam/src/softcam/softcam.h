@@ -82,4 +82,10 @@ extern "C"
         the virtual camera. Otherwise, it returns `false`.
     */
     bool        SOFTCAM_API scIsConnected(scCamera camera);
+
+    /*
+        WVC 0.15: whether an application really reads the camera (see softcam.cpp).
+    */
+    bool        SOFTCAM_API scGetReaderInfo(scCamera camera, unsigned* ms_since_read, unsigned* reader_version,
+                                            unsigned* generation, bool* connected);
 }

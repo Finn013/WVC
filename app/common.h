@@ -334,8 +334,7 @@ struct CamMode {
     std::wstring Key() const;    // "1280x720@30.00/MJPG"
     std::wstring Label() const;  // "1280×720, 30 к/с, MJPG"
 };
-std::vector<CamMode> CamModesFor(const std::wstring& link);
-void WebcamRestart(const std::wstring& link);  // «Перезапустить камеру»: reopen the device (after Zoom & co.)  // seen when the camera was last opened
+std::vector<CamMode> CamModesFor(const std::wstring& link);  // seen when the camera was last opened
 struct InputStats {
     bool exists = false;
     int status = 0, fpsX10 = 0, w = 0, h = 0;
@@ -504,6 +503,15 @@ bool IsValidFps(int f);  // 24 / 30 / 50 / 60
 extern std::atomic<bool> g_camOk;
 bool CameraDllLoaded();
 bool LoadCameraDll();
+// 0.15: who reads the camera — from the time stamp the camera DLL in Zoom etc. writes on every frame it takes
+struct CamReaderInfo {
+    bool known = false;       // the DLL next to WVC.exe answers (0.15+) and the camera exists
+    bool reading = false;     // an application took a frame within the last ~1.5 s
+    bool connected = false;   // some receiver is attached (also an old DLL that writes no stamp)
+    bool oldReader = false;   // attached, but no stamp: the application loaded an older WVC Camera DLL
+    unsigned msSinceRead = 0xFFFFFFFFu, readerVersion = 0, generation = 0;
+};
+CamReaderInfo CameraReaderInfo();
 struct RectD {
     double x0 = 0, y0 = 0, x1 = 0, y1 = 0;
     double W() const { return x1 - x0; }
@@ -606,4 +614,5 @@ void DoExportJson(HWND owner);
 void DoImportJson(HWND owner);
 void ReloadAfterImport();
 void RestartCameraForFormat(const wchar_t* note);
+void RestartCamera();  // 0.15: «Перезапустить камеру» — a new shared memory block / generation
 bool WritePlaceholder(const std::wstring& image);  // for the camera DLL while WVC is closed (empty = built in)

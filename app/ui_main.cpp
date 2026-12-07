@@ -2,6 +2,8 @@
 // docks «Сцены», «Источники», «Переходы», «Управление»; tray, hotkeys, frames around captured screen areas.
 #include "common.h"
 
+#include <tlhelp32.h>
+
 HINSTANCE g_hInst;
 HWND g_main = nullptr;
 HFONT g_font = nullptr, g_fontBold = nullptr, g_fontSym = nullptr, g_fontBig = nullptr;
@@ -13,16 +15,169 @@ HBRUSH g_brDark = nullptr, g_brPanel = nullptr, g_brList = nullptr;
 
 int S(int v) { return MulDiv(v, static_cast<int>(g_dpi), 96); }
 
+// ---------------------------------------------------------------------------
+// 0.15: exit watchdog — once closing has started, the process ends within a few seconds whatever hangs
+// (a join of a capture / webcam / phone thread, COM or Media Foundation teardown, a swallowed WM_QUIT)
+// ---------------------------------------------------------------------------
+static std::atomic<ULONGLONG> g_exitDeadline{0};
+static std::atomic<const wchar_t*> g_exitStep{L""};
+
+static void ArmExitWatchdog(DWORD ms, const wchar_t* step) {
+    g_exitStep = step;
+    g_exitDeadline = GetTickCount64() + ms;  // a later call sets a new deadline
+    static std::atomic<bool> started{false};
+    if (started.exchange(true)) return;
+    std::thread([] {
+        for (;;) {
+            Sleep(100);
+            const ULONGLONG dl = g_exitDeadline;
+            if (!dl || GetTickCount64() < dl) continue;
+            const std::wstring m = std::wstring(L"WVC: выход завис (шаг «") + g_exitStep.load() +
+                                   L"») — процесс завершён принудительно (сторожевой таймер)";
+            // the log may itself be what hangs: write it from another thread and do not wait long
+            std::thread([m] { LogErr(m); }).detach();
+            Sleep(300);
+            TerminateProcess(GetCurrentProcess(), 2);
+        }
+    }).detach();
+}
+
+// ---------------------------------------------------------------------------
+// 0.15: single instance. A second WVC.exe shows the running one (also when it is hidden in the tray); a running
+// WVC without a window or not answering for ~2 s is a hung leftover: it is ended (only WVC.exe from this same path).
+// ---------------------------------------------------------------------------
+static bool ShowOtherInstance() {
+    HWND w = FindWindowW(L"WVCMain", nullptr);  // finds hidden windows too
+    if (!w) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(w, &pid);
+    if (pid) AllowSetForegroundWindow(pid);
+    DWORD_PTR res = 0;
+    if (!SendMessageTimeoutW(w, WM_APP + 41 /* WM_WVC_SHOW */, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &res))
+        return false;  // hung
+    if (res != 1) {  // an older WVC (0.14 and before) does not know the message
+        ShowWindowAsync(w, SW_SHOW);
+        ShowWindowAsync(w, SW_RESTORE);
+        SetForegroundWindow(w);
+    }
+    return true;
+}
+
+struct OtherWvc {
+    DWORD pid = 0;
+    bool samePath = false;
+    ULONGLONG ageMs = 0;
+    std::wstring path;
+};
+
+static std::vector<OtherWvc> FindOtherWvc() {
+    std::vector<OtherWvc> out;
+    const std::wstring me = ExePath();
+    const size_t slash = me.find_last_of(L"\\/");
+    const std::wstring meName = slash == std::wstring::npos ? me : me.substr(slash + 1);
+    const DWORD self = GetCurrentProcessId();
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return out;
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe)) {
+        if (pe.th32ProcessID == self || _wcsicmp(pe.szExeFile, meName.c_str()) != 0) continue;
+        OtherWvc o;
+        o.pid = pe.th32ProcessID;
+        HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, o.pid);
+        if (h) {
+            wchar_t path[1024] = {};
+            DWORD n = 1024;
+            if (QueryFullProcessImageNameW(h, 0, path, &n)) {
+                o.path.assign(path, n);
+                o.samePath = _wcsicmp(o.path.c_str(), me.c_str()) == 0;
+            }
+            FILETIME c{}, e{}, k{}, u{}, now{};
+            if (GetProcessTimes(h, &c, &e, &k, &u)) {
+                GetSystemTimeAsFileTime(&now);
+                const ULONGLONG a = (static_cast<ULONGLONG>(now.dwHighDateTime) << 32) | now.dwLowDateTime;
+                const ULONGLONG b = (static_cast<ULONGLONG>(c.dwHighDateTime) << 32) | c.dwLowDateTime;
+                o.ageMs = a > b ? (a - b) / 10000 : 0;
+            }
+            CloseHandle(h);
+        } else {
+            o.path = L"(нет доступа, ошибка " + std::to_wstring(GetLastError()) + L")";
+        }
+        out.push_back(o);
+    }
+    CloseHandle(snap);
+    return out;
+}
+
+// returns how many were ended; notes go to the log once this instance has started
+static int EndStaleWvc(std::vector<std::wstring>* notes) {
+    int killed = 0;
+    for (const OtherWvc& o : FindOtherWvc()) {
+        if (!o.samePath) {
+            notes->push_back(L"Другой WVC.exe (pid " + std::to_wstring(o.pid) + L", " + o.path + L") — из другой папки, не трогаю");
+            continue;
+        }
+        HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, o.pid);
+        if (!h) {
+            notes->push_back(L"Не удалось открыть зависший WVC.exe (pid " + std::to_wstring(o.pid) + L"), ошибка " +
+                             std::to_wstring(GetLastError()));
+            continue;
+        }
+        if (TerminateProcess(h, 3)) {
+            WaitForSingleObject(h, 3000);
+            ++killed;
+            notes->push_back(L"Завершён зависший WVC.exe (pid " + std::to_wstring(o.pid) + L", работал " +
+                             std::to_wstring(o.ageMs / 1000) + L" с)");
+        } else {
+            notes->push_back(L"Не удалось завершить зависший WVC.exe (pid " + std::to_wstring(o.pid) + L"), ошибка " +
+                             std::to_wstring(GetLastError()));
+        }
+        CloseHandle(h);
+    }
+    return killed;
+}
+
+// called when the single-instance mutex is taken. true: this process starts (and now owns the mutex)
+static bool TakeOverSingleInstance(HANDLE single, std::vector<std::wstring>* notes) {
+    const ULONGLONG t0 = GetTickCount64();
+    for (;;) {
+        if (ShowOtherInstance()) return false;
+        // the other one may be just finishing: then the mutex becomes free (or abandoned)
+        const DWORD w = WaitForSingleObject(single, 200);
+        if (w == WAIT_OBJECT_0 || w == WAIT_ABANDONED) {
+            notes->push_back(L"Предыдущий WVC как раз завершился — запускаюсь");
+            return true;
+        }
+        const ULONGLONG el = GetTickCount64() - t0;
+        if (el < 2000) continue;
+        // a WVC from this folder started a moment ago may still be loading (no window yet): give it up to 10 s
+        bool young = false;
+        for (const OtherWvc& o : FindOtherWvc())
+            if (o.samePath && o.ageMs < 8000) young = true;
+        if (young && el < 10000) continue;
+        break;
+    }
+    notes->push_back(L"WVC уже запущен, но без окна или не отвечает 2 с — завершаю зависший процесс");
+    EndStaleWvc(notes);
+    const DWORD w = WaitForSingleObject(single, 3000);
+    if (w == WAIT_OBJECT_0 || w == WAIT_ABANDONED) return true;
+    MessageBoxW(nullptr,
+                L"WVC уже запущен, но не отвечает, и закрыть его не удалось (возможно, он запущен из другой папки "
+                L"или от имени администратора).\n\nЗакройте WVC.exe в диспетчере задач и запустите WVC снова.",
+                L"WVC", MB_ICONWARNING);
+    return false;
+}
+
 namespace {
 enum {
     IDC_PROGRAM = 100, IDC_NEXTPV, IDC_NEXT_COMBO, IDC_SWAP, IDC_SCENES, IDC_SC_ADD, IDC_SC_DEL, IDC_SC_REN, IDC_SC_UP,
     IDC_SC_DOWN, IDC_SOURCES, IDC_SR_ADD, IDC_SR_DEL, IDC_SR_PROPS, IDC_SR_UP, IDC_SR_DOWN, IDC_TR_TYPE, IDC_TR_MS,
-    IDC_TR_SPIN, IDC_START, IDC_PAUSE, IDC_SETTINGS, IDC_EXIT, IDC_TR_DIR, IDC_TR_EASE, IDC_LAST
+    IDC_TR_SPIN, IDC_START, IDC_PAUSE, IDC_SETTINGS, IDC_EXIT, IDC_TR_DIR, IDC_TR_EASE, IDC_RESTARTCAM, IDC_LAST
 };
 enum {
-    ID_TRAY_OPEN = 900, ID_TRAY_TOGGLE, ID_TRAY_PAUSE, ID_TRAY_SWAP, ID_TRAY_EXIT, ID_TRAY_SCENE0 = 920,  // .. 999
+    ID_TRAY_OPEN = 900, ID_TRAY_TOGGLE, ID_TRAY_PAUSE, ID_TRAY_SWAP, ID_TRAY_EXIT, ID_TRAY_RESTARTCAM, ID_TRAY_SCENE0 = 920,  // .. 999
     ID_MENU_SETTINGS = 1200, ID_MENU_EXPORT, ID_MENU_IMPORT, ID_MENU_EXIT, ID_MENU_UNDO, ID_MENU_REDO, ID_MENU_DOCK0,
-    ID_MENU_DOCKRESET = ID_MENU_DOCK0 + 8, ID_MENU_LOG, ID_MENU_UPDATES, ID_MENU_ABOUT, ID_MENU_EDITNEXT, ID_MENU_README,
+    ID_MENU_DOCKRESET = ID_MENU_DOCK0 + 8, ID_MENU_LOG, ID_MENU_UPDATES, ID_MENU_ABOUT, ID_MENU_EDITNEXT, ID_MENU_README, ID_MENU_RESTARTCAM,
     ID_M_PROPS = 1000, ID_M_RESET, ID_M_FIT, ID_M_STRETCH, ID_M_CENTER, ID_M_CENTERH, ID_M_CENTERV, ID_M_ROTCW,
     ID_M_ROTCCW, ID_M_ROT180, ID_M_FLIPH, ID_M_FLIPV, ID_M_TOP, ID_M_UP, ID_M_DOWN, ID_M_BOTTOM, ID_M_VIS, ID_M_LOCK,
     ID_M_RENAME, ID_M_DUP, ID_M_DEL, ID_M_OUTPUT, ID_M_SELECTREGION,
@@ -31,6 +186,7 @@ enum {
 };
 const UINT WM_TRAY = WM_APP + 1;
 const UINT WM_FRAME_DONE = WM_APP + 7;
+const UINT WM_WVC_SHOW = WM_APP + 41;  // 0.15: a second WVC.exe asks the running one to show its window
 const UINT_PTR kTimerStatus = 1, kTimerPreview = 2, kTimerFollow = 3;
 
 HWND g_c[IDC_LAST] = {};
@@ -1152,11 +1308,17 @@ bool SelectRegion(HINSTANCE hInst, RECT* out) {
     SetForegroundWindow(hwnd);
     SetFocus(hwnd);
     MSG msg;
-    while (!st.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    bool quit = false;
+    while (!st.done) {
+        if (GetMessageW(&msg, nullptr, 0, 0) <= 0) {
+            quit = true;  // 0.15: WVC is closing — do not swallow WM_QUIT (the main loop must see it)
+            break;
+        }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
     DestroyWindow(hwnd);
+    if (quit) PostQuitMessage(0);
     g_sel = prev;
     DeleteObject(st.font);
     if (st.ok) *out = st.result;
@@ -2107,7 +2269,7 @@ void UiStatus() {
     else {
         const int inst = CameraInstallState();
         if (inst == 0) s = L"Камера «WVC Camera» не установлена в Windows: «Настройки → Дополнительно → Установить». ";
-        else if (inst == 2) s = L"«WVC Camera» установлена из другой папки: переустановите в «Настройки → Дополнительно». ";
+        else if (inst == 2) s = L"«WVC Camera» в Windows — из другой папки или старой версии: переустановите в «Настройки → Дополнительно» и перезапустите Zoom. ";
     }
     s += g_streaming ? (g_paused ? L"Пауза — камера показывает картинку паузы." : L"Камера показывает сцену «" +
                                                                                     (CurSceneC(p) ? CurSceneC(p)->name : L"") + L"».")
@@ -2115,6 +2277,27 @@ void UiStatus() {
     {
         const std::wstring st = RenderStatsLine();
         if (!st.empty()) s += L"  " + st + L".";
+    }
+    // 0.15: does an application really take frames (the DLL in it stamps the shared block on every frame)
+    if (g_camOk) {
+        const CamReaderInfo ri = CameraReaderInfo();
+        if (ri.known) {
+            const int state = ri.reading ? 1 : ri.oldReader ? 2 : 0;
+            s += state == 1   ? L"  Камеру читает приложение: да."
+                 : state == 2 ? L"  Камеру читает приложение: да, но со старой версией «WVC Camera» — переустановите камеру и перезапустите Zoom."
+                              : L"  Камеру читает приложение: нет.";
+            static int logged = -1;
+            if (state != logged) {
+                if (logged != -1 || state != 0) {
+                    if (state == 2)
+                        LogErr(L"Камеру открыло приложение со старой версией WVCCam.dll (не 0.15): переустановите камеру "
+                               L"(«Настройки → Дополнительно») и перезапустите Zoom/Telegram/браузер");
+                    else
+                        LogMsg(state == 1 ? L"Камеру читает приложение: да" : L"Камеру читает приложение: нет");
+                }
+                logged = state;
+            }
+        }
     }
     // phones in the current scene
     if (const Scene* sc = CurSceneC(p)) {
@@ -2176,7 +2359,7 @@ std::vector<int> DockCtls(int d) {
     case DOCK_SCENES: return {IDC_SCENES, IDC_SC_ADD, IDC_SC_DEL, IDC_SC_REN, IDC_SC_UP, IDC_SC_DOWN};
     case DOCK_SOURCES: return {IDC_SOURCES, IDC_SR_ADD, IDC_SR_DEL, IDC_SR_PROPS, IDC_SR_UP, IDC_SR_DOWN};
     case DOCK_TRANS: return {IDC_TR_TYPE, IDC_TR_DIR, IDC_TR_EASE, IDC_TR_MS, IDC_TR_SPIN};
-    default: return {IDC_START, IDC_PAUSE, IDC_SETTINGS, IDC_EXIT};
+    default: return {IDC_START, IDC_PAUSE, IDC_RESTARTCAM, IDC_SETTINGS, IDC_EXIT};
     }
 }
 
@@ -2314,6 +2497,8 @@ void Layout(HWND hwnd) {
         MoveWindow(C(IDC_START), d.left + pad, y, bw, big, TRUE);
         y += big + pad;
         MoveWindow(C(IDC_PAUSE), d.left + pad, y, bw, bh + 2, TRUE);
+        y += bh + 2 + pad;
+        MoveWindow(C(IDC_RESTARTCAM), d.left + pad, y, bw, bh + 2, TRUE);
         y += bh + 2 + pad;
         MoveWindow(C(IDC_SETTINGS), d.left + pad, y, bw, bh + 2, TRUE);
         y += bh + 2 + pad;
@@ -2694,6 +2879,7 @@ void CreateControls(HWND hwnd) {
     SendMessageW(spin, UDM_SETACCEL, 1, reinterpret_cast<LPARAM>(&acc));
     Mk(hwnd, L"BUTTON", L"▶  Старт камеры", od, IDC_START);
     Mk(hwnd, L"BUTTON", L"❚❚  Пауза", od, IDC_PAUSE);
+    Mk(hwnd, L"BUTTON", L"↻  Перезапустить камеру", od, IDC_RESTARTCAM);
     Mk(hwnd, L"BUTTON", L"⚙  Настройки", od, IDC_SETTINGS);
     Mk(hwnd, L"BUTTON", L"Выход", od, IDC_EXIT);
     g_tips = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, 0, 0, 0, 0,
@@ -2715,6 +2901,8 @@ void CreateControls(HWND hwnd) {
     AddTip(IDC_TR_MS, L"0 — смена без перехода");
     AddTip(IDC_START, L"Камера «WVC Camera» начинает показывать сцену (Ctrl+Shift+F5). Остановлена — картинка паузы.");
     AddTip(IDC_PAUSE, L"Пауза: камера показывает картинку паузы, источники остаются включены (Ctrl+Shift+6)");
+    AddTip(IDC_RESTARTCAM, L"Пересоздать камеру «WVC Camera», если Zoom/Telegram показывают чёрный кадр или заставку. "
+                           L"Если не помогло — в Zoom переключите камеру на другую и обратно.");
 }
 
 // ---------------------------------------------------------------------------
@@ -3120,6 +3308,10 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_POWERBROADCAST:
         if (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND) g_resetCapture = true;
         return TRUE;
+    case WM_WVC_SHOW:
+        ShowMain();
+        g_uiVisible = true;
+        return 1;
     case WM_FRAME_DONE:
         SaveProject();
         UiRefresh();
@@ -3131,6 +3323,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             HMENU m = CreatePopupMenu();
             AppendMenuW(m, MF_STRING, ID_TRAY_TOGGLE, g_streaming ? L"■  Стоп камеры" : L"▶  Старт камеры");
             AppendMenuW(m, MF_STRING | (g_streaming ? 0 : MF_GRAYED), ID_TRAY_PAUSE, g_paused ? L"Продолжить" : L"Пауза");
+            AppendMenuW(m, MF_STRING | (CameraDllLoaded() ? 0 : MF_GRAYED), ID_TRAY_RESTARTCAM, L"Перезапустить камеру");
             AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
             {
                 Project p = ProjSnapshot();
@@ -3172,6 +3365,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case ID_MENU_EXPORT: DoExportJson(hwnd); return 0;
         case ID_MENU_IMPORT: DoImportJson(hwnd); return 0;
         case ID_MENU_EXIT: DestroyWindow(hwnd); return 0;
+        case ID_MENU_RESTARTCAM: RestartCamera(); return 0;
         case ID_MENU_UNDO: UndoStep(false); return 0;
         case ID_MENU_REDO: UndoStep(true); return 0;
         case ID_MENU_EDITNEXT: SetEditNext(!g_editNext); return 0;
@@ -3210,8 +3404,10 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case IDC_PAUSE: TogglePause(); break;
         case ID_TRAY_SWAP:
         case IDC_SWAP: SwapNext(); break;
+        case ID_TRAY_RESTARTCAM:
+        case IDC_RESTARTCAM: RestartCamera(); break;
         case ID_TRAY_EXIT:
-        case IDC_EXIT: DestroyWindow(hwnd); break;
+        case IDC_EXIT: DestroyWindow(hwnd); break;  // a real exit, also with «закрывать в трей»
         case IDC_SETTINGS: OpenSettings(0); break;
         case IDC_NEXT_COMBO:
             if (code == CBN_SELCHANGE && !g_syncing) {
@@ -3301,6 +3497,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_DESTROY: {
+        ArmExitWatchdog(6000, L"закрытие окна");  // 0.15: whatever hangs from here on, the process still ends
         WINDOWPLACEMENT wpl{sizeof(wpl)};
         if (GetWindowPlacement(hwnd, &wpl)) {
             const RECT& r = wpl.rcNormalPosition;
@@ -3338,6 +3535,25 @@ void RestartCameraForFormat(const wchar_t* note) {
     SetNote(n);
 }
 
+// 0.15: «Перезапустить камеру» — the shared memory block is created anew (a new generation); the camera DLL in
+// Zoom/Telegram picks it up by itself within about half a second
+void RestartCamera() {
+    if (!CameraDllLoaded()) {
+        SetNote(L"Нет WVCCam.dll рядом с WVC.exe — перезапускать нечего.");
+        return;
+    }
+    LogMsg(L"Перезапуск камеры (команда «Перезапустить камеру»)");
+    RestartCameraForFormat(L"Камера перезапущена: ");
+    const CamReaderInfo ri = CameraReaderInfo();
+    if (g_camOk)
+        LogMsg(L"Камера перезапущена: " + std::to_wstring(g_camW.load()) + L"×" + std::to_wstring(g_camH.load()) + L", " +
+               std::to_wstring(g_camFps.load()) + L" к/с, поколение " + std::to_wstring(ri.generation) +
+               L". Если Zoom всё ещё показывает чёрный кадр — переключите в нём камеру на другую и обратно.");
+    else
+        LogErr(L"Камера после перезапуска ещё не создана — WVC повторяет попытку каждые 0,3 с");
+    UiStatus();
+}
+
 // ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
@@ -3348,14 +3564,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int nCmdShow) {
     if (cmdLine && wcsstr(cmdLine, L"--unregister")) return DoRegisterCamera(false);
 
     HANDLE single = CreateMutexW(nullptr, TRUE, L"Local\\WVC.SingleInstance");
+    std::vector<std::wstring> startNotes;
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        HWND other = FindWindowW(L"WVCMain", nullptr);
-        if (other) {
-            ShowWindow(other, SW_SHOW);
-            ShowWindow(other, SW_RESTORE);
-            SetForegroundWindow(other);
+        // 0.15: show the running WVC; a hung one (no window / not answering) is ended and this one starts
+        if (!TakeOverSingleInstance(single, &startNotes)) {
+            if (single) CloseHandle(single);
+            return 0;
         }
-        return 0;
     }
     g_hInst = hInst;
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -3387,6 +3602,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int nCmdShow) {
         SaveProject();
     }
     LogMsg(L"WVC " WVC_VERSION L" запущен: " + ExePath());
+    for (const auto& n : startNotes) LogMsg(n);
     DocksLoad();
     LoadHotkeys();
     if (!LoadCameraDll()) LogErr(L"Не загрузился WVCCam.dll рядом с WVC.exe");
@@ -3460,6 +3676,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int nCmdShow) {
         AppendMenuW(f, MF_STRING, ID_MENU_EXPORT, L"Сохранить настройки в JSON…");
         AppendMenuW(f, MF_STRING, ID_MENU_IMPORT, L"Загрузить настройки из JSON…");
         AppendMenuW(f, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(f, MF_STRING, ID_MENU_RESTARTCAM, L"Перезапустить камеру");
+        AppendMenuW(f, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(f, MF_STRING, ID_MENU_EXIT, L"Выход");
         AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(f), L"Файл");
         HMENU e = CreatePopupMenu();
@@ -3519,17 +3737,49 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int nCmdShow) {
             DispatchMessageW(&msg);
         }
     }
+    // 0.15: exit. Settings are saved first; then everything is stopped in parallel with a time limit, and the process
+    // always ends (TerminateProcess) — a thread that does not stop can no longer keep WVC.exe alive in the background.
     g_quitting = true;
     g_streaming = false;
-    LogMsg(L"WVC закрыт");
+    ArmExitWatchdog(3000, L"сохранение настроек");
     SaveProject();
-    RenderStop();
-    InputsShutdown();
-    AdbShutdown();
+    ArmExitWatchdog(3000, L"остановка камеры и источников");  // 2,5 s for the stop below + a margin
+    struct StopState {
+        std::atomic<bool> render{false}, inputs{false}, adb{false};
+        HANDLE ev[2] = {};
+    };
+    auto st = std::make_shared<StopState>();
+    st->ev[0] = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    st->ev[1] = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    std::thread([st] {
+        RenderStop();  // the camera block is marked inactive: Zoom shows the «WVC не запущен» picture
+        st->render = true;
+        InputsShutdown();
+        st->inputs = true;
+        SetEvent(st->ev[0]);
+    }).detach();
+    std::thread([st] {
+        AdbShutdown();
+        st->adb = true;
+        SetEvent(st->ev[1]);
+    }).detach();
+    const bool clean = WaitForMultipleObjects(2, st->ev, TRUE, 2500) == WAIT_OBJECT_0;
     if (g_frameFont) DeleteObject(g_frameFont);
-    MFShutdown();
-    if (g_wsaOk) WSACleanup();
-    CoUninitialize();
-    if (single) CloseHandle(single);
+    if (clean) {
+        LogMsg(L"WVC закрыт (чистый выход)");
+    } else {
+        std::wstring left;
+        if (!st->render) left += L" камера/рендер;";
+        if (!st->inputs) left += L" источники (захват, веб-камера, телефон, видео);";
+        if (!st->adb) left += L" adb;";
+        LogErr(L"WVC закрыт принудительно: за 2,5 с не остановились:" + left);
+    }
+    // MFShutdown / WSACleanup / CoUninitialize are skipped on purpose: the process ends right now anyway, and they
+    // are where a stuck capture or webcam thread could keep it alive
+    if (single) {
+        ReleaseMutex(single);
+        CloseHandle(single);
+    }
+    TerminateProcess(GetCurrentProcess(), clean ? 0 : 1);
     return 0;
 }

@@ -35,6 +35,9 @@ class FrameBuffer
     uint64_t        frameCounter() const;
     bool            active() const;
     bool            connected() const;
+    // WVC 0.15 (0 / false for a block made by an older sender)
+    uint32_t        generation() const;
+    bool            readerInfo(uint32_t* out_ms_since_read, uint32_t* out_reader_version) const;
 
     void            deactivate();
     void            write(const void* image_bits);
@@ -53,8 +56,10 @@ class FrameBuffer
     static constexpr float WATCHDOG_MONITOR_INTERVAL = 0.02f;
     static constexpr float WATCHDOG_TIMEOUT = 0.5f;
 
- private:
+ public:
     struct Header;
+
+ private:
 
     mutable NamedMutex      m_mutex;
     SharedMemory            m_shmem;
