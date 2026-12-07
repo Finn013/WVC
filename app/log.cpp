@@ -726,6 +726,7 @@ void OpenLogWindow() {
     g_logWin = CreateWindowExW(0, L"WVCLog", L"WVC — журнал", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                                mr.left + ((mr.right - mr.left) - w) / 2, mr.top + ((mr.bottom - mr.top) - h) / 2, w, h,
                                nullptr, nullptr, g_hInst, nullptr);
+    if (g_logWin) ApplyCaptureExclusion();  // 0.18
     if (!g_logWin) {
         LogWinErr(LV_ERR, L"Интерфейс", L"Окно журнала не открылось", GetLastError());
         return;

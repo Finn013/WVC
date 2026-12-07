@@ -287,7 +287,8 @@ struct CamRegCheck {
     bool localOld = false;   // WVCCam.dll next to WVC.exe is not this version (a locked file was not replaced)
 };
 
-static std::wstring ExpectedDllVersion() { return std::wstring(WVC_VERSION) + L".0.0"; }
+// 0.18: the camera DLL keeps its own version (it did not change in 0.18: no reinstall of the camera)
+static std::wstring ExpectedDllVersion() { return std::wstring(WVC_DLL_VERSION) + L".0.0"; }
 
 static CamRegCheck CheckCamReg() {
     CamRegCheck c;
@@ -344,10 +345,10 @@ void CheckCameraRegistration() {
            (c.bad32 ? L" — НЕ совпадает" : L""));
     g_camRegAt = 0;
     if (c.localOld) {
-        LogErr(L"WVCCam.dll рядом с WVC.exe не версии " WVC_VERSION L" (" + VerText(c.myVer64) +
+        LogErr(L"WVCCam.dll рядом с WVC.exe не версии " WVC_DLL_VERSION L" (" + VerText(c.myVer64) +
                L") — файл, видимо, был занят при распаковке");
         MessageBoxW(g_main,
-                    (L"Файл камеры WVCCam.dll рядом с WVC.exe — не версии " WVC_VERSION L" (" + VerText(c.myVer64) +
+                    (L"Файл камеры WVCCam.dll рядом с WVC.exe — не версии " WVC_DLL_VERSION L" (" + VerText(c.myVer64) +
                      L").\n\nСкорее всего, при распаковке он был занят: Zoom, Telegram или браузер держали камеру открытой.\n\n"
                      L"Закройте WVC, полностью закройте Zoom/Telegram/браузер (в Zoom — значок в трее → «Выйти») и распакуйте "
                      L"WVC.zip поверх ещё раз.")
@@ -562,6 +563,7 @@ enum {
     S_PCONN = 500, S_PRES, S_PCODEC, S_PROT,
     S_GLARE = 250, S_UPDCHECK, S_UPDNOW, S_PHOLDER, S_PHOLDER_BTN, S_PHOLDER_CLR, S_LOGWIN,
     S_NEXTFRAME = 260, S_PACE, S_SCALE, S_CAPTURE,
+    S_PROCMODE = 270, S_HIDESELF, S_PROCNOW,
     S_KEEPCAM = 600, S_INSTALL, S_UNINSTALL, S_CAMSTATE, S_EXPORT, S_IMPORT, S_OPENDIR,
 };
 const int kPages = 5;
@@ -621,6 +623,9 @@ void SyncAll() {
     CSet(S_PACE, p.outPace);
     CSet(S_SCALE, p.scaleMode);
     CSet(S_CAPTURE, p.captureMode);
+    CSet(S_PROCMODE, p.procMode);
+    BSet(S_HIDESELF, p.hideSelf);
+    TSet(S_PROCNOW, L"Сейчас: " + GpuPathText());
     BSet(S_LIVE, p.liveWhenStopped);
     BSet(S_GLARE, p.hideStartGlare);
     BSet(S_UPDCHECK, p.checkUpdates);
@@ -683,6 +688,8 @@ void ReadAll() {
     p.outPace = std::clamp(CGet(S_PACE), 0, 1);
     p.scaleMode = std::clamp(CGet(S_SCALE), 0, 1);
     p.captureMode = std::clamp(CGet(S_CAPTURE), 0, 1);
+    p.procMode = std::clamp(CGet(S_PROCMODE), 0, 2);
+    p.hideSelf = BGet(S_HIDESELF);
     p.liveWhenStopped = BGet(S_LIVE);
     p.hideStartGlare = BGet(S_GLARE);
     p.checkUpdates = BGet(S_UPDCHECK);
@@ -741,6 +748,8 @@ bool Apply() {
         p.outPace = w.outPace;
         p.scaleMode = w.scaleMode;
         p.captureMode = w.captureMode;
+        p.procMode = w.procMode;
+        p.hideSelf = w.hideSelf;
         p.keepCamOn = w.keepCamOn;
         p.liveWhenStopped = w.liveWhenStopped;
         p.minToTray = w.minToTray;
@@ -757,6 +766,7 @@ bool Apply() {
         MessageBoxW(s.dlg, L"Не удалось подготовить заставку из этой картинки — камера покажет заставку по умолчанию.", L"WVC",
                     MB_ICONWARNING);
     g_pauseDirty = true;
+    ApplyCaptureExclusion();  // 0.18: «Не показывать окна WVC в захвате» at once
     for (int i = 0; i < HA_COUNT; ++i) g_hk[i] = s.hk[i];
     SaveHotkeysToIni();
     if (s.page != 2) RegisterHotkeys(g_main);
@@ -1019,6 +1029,16 @@ void BuildPages(SetState& s, int formW, int formH, int formX) {
         keep(S_NEXTFRAME, f.Check(L"Показывать пунктир следующей сцены", S_NEXTFRAME));
         f.Hint(L"Синий пунктир на экране — какой участок (и в какой форме) возьмёт сцена в «Следующий». Область можно "
                L"заранее двигать за ярлык и растягивать за края. В эфир пунктир не попадает.", 2);
+        f.Header(L"Нагрузка на компьютер");
+        keep(S_PROCMODE, f.Combo(L"Обработка:", S_PROCMODE, {L"Авто (видеокарта, если есть)", L"Видеокарта", L"Процессор (как в 0.17)"}, 260));
+        keep(S_PROCNOW, f.Label(L"Сейчас: …", 20));
+        f.Hint(L"На видеокарте WVC захватывает экран и окна, масштабирует, поворачивает, вырезает формы и смешивает источники "
+               L"почти без участия процессора. Если видеокарта даст сбой, WVC сам перейдёт на процессор (запись в «Журнале», "
+               L"модуль [Видеокарта]). Внизу главного окна видно «GPU» или «CPU» и загрузку процессора программой WVC.", 3);
+        keep(S_HIDESELF, f.Check(L"Не показывать окна WVC в захвате экрана", S_HIDESELF));
+        f.Hint(L"Окно WVC, «Свойства», «Настройки» и журнал не попадают ни в камеру, ни в чужую демонстрацию экрана — нет "
+               L"«зеркала в зеркале». Windows 10 2004 и новее. Рамки областей в кадр не попадают никогда.", 2);
+        f.Header(L"Поведение");
         keep(S_LIVE, f.Check(L"Живой предпросмотр, пока камера остановлена (источники включены)", S_LIVE));
         f.Hint(L"Без живого предпросмотра веб-камера и телефон включаются только во время трансляции, как раньше.", 2);
         keep(S_GLARE, f.Check(L"Скрывать засвет при старте веб-камеры и камеры телефона", S_GLARE));
@@ -1197,6 +1217,7 @@ void OpenSettings(int page) {
     const int y = (std::max)(static_cast<int>(work.top), static_cast<int>(mr.top + ((mr.bottom - mr.top) - h) / 2));
     st.dlg = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, L"WVCSettings", L"Настройки", style, x, y, w, h,
                              g_main, nullptr, g_hInst, nullptr);
+    if (st.dlg) ApplyCaptureExclusion();  // 0.18
     if (!st.dlg) {
         g_ss = nullptr;
         return;

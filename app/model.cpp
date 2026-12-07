@@ -352,6 +352,8 @@ void ProjectToIni(const Project& p, IniDoc* d) {
     d->SetInt(kMain, L"PaceMode", p.outPace);
     d->SetInt(kMain, L"ScaleMode", p.scaleMode);
     d->SetInt(kMain, L"CaptureMode", p.captureMode);
+    d->SetInt(kMain, L"ProcMode", p.procMode);
+    d->SetInt(kMain, L"HideFromCapture", p.hideSelf);
     d->SetInt(kMain, L"KeepCamOn", p.keepCamOn);
     d->SetInt(kMain, L"LiveWhenStopped", p.liveWhenStopped);
     d->SetInt(kMain, L"MinToTray", p.minToTray);
@@ -405,6 +407,8 @@ static void ProjectFromIni11(const IniDoc& d, Project* p) {
     p->outPace = std::clamp(d.Int(kMain, L"PaceMode", 0), 0, 1);
     p->scaleMode = std::clamp(d.Int(kMain, L"ScaleMode", 0), 0, 1);
     p->captureMode = std::clamp(d.Int(kMain, L"CaptureMode", 0), 0, 1);
+    p->procMode = std::clamp(d.Int(kMain, L"ProcMode", 0), 0, 2);  // 0.18
+    p->hideSelf = d.Int(kMain, L"HideFromCapture", 1) != 0;
     p->keepCamOn = d.Int(kMain, L"KeepCamOn", 0) != 0;
     p->liveWhenStopped = d.Int(kMain, L"LiveWhenStopped", 1) != 0;
     p->minToTray = d.Int(kMain, L"MinToTray", 1) != 0;

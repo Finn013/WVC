@@ -1195,6 +1195,7 @@ bool OpenProperties(int uid, bool isNew) {
     std::wstring title = L"Свойства — " + st.edit.name + L" (" + kTypeNames[st.edit.type] + L")";
     st.dlg = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, L"WVCProps", title.c_str(), style, x, y, w, h,
                              g_main, nullptr, g_hInst, nullptr);
+    if (st.dlg) ApplyCaptureExclusion();  // 0.18
     if (!st.dlg) {
         g_ps = nullptr;
         g_soloUid = 0;

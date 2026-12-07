@@ -1070,6 +1070,81 @@ void ExcludeFromCapture(HWND h) {
     if (f && h) f(h, 0x11 /* WDA_EXCLUDEFROMCAPTURE */);
 }
 
+// 0.18: «Не показывать окна WVC в захвате» — every top-level window of WVC (main window, Properties, Settings, log,
+// phone window, small dialogs) gets WDA_EXCLUDEFROMCAPTURE (or WDA_NONE when switched off), so a captured area that
+// shows WVC does not become a «mirror in a mirror». The frames and the region selection keep their own exclusion
+// (always on, see ExcludeFromCapture). Windows older than 10 2004 would show a black box instead: left alone there.
+// 0.18: helpers of ApplyCaptureExclusion (inside the anonymous namespace opened above)
+struct AffCtx {
+    DWORD pid = 0, aff = 0;
+    BOOL(WINAPI* set)(HWND, DWORD) = nullptr;
+    BOOL(WINAPI* get)(HWND, DWORD*) = nullptr;
+    int changed = 0, failed = 0;
+    DWORD err = 0;
+};
+BOOL CALLBACK AffEnum(HWND h, LPARAM lp) {
+    AffCtx* c = reinterpret_cast<AffCtx*>(lp);
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    if (pid != c->pid) return TRUE;
+    wchar_t cls[64] = {};
+    GetClassNameW(h, cls, 64);
+    if (!wcscmp(cls, L"WVCFrame") || !wcscmp(cls, L"WVCSelect") || !wcscmp(cls, L"IME") || !wcscmp(cls, L"MSCTFIME UI"))
+        return TRUE;  // frames: always hidden; IME windows: not ours to change
+    DWORD cur = 0;
+    if (c->get && c->get(h, &cur) && cur == c->aff) return TRUE;
+    if (c->set(h, c->aff)) {
+        ++c->changed;
+    } else {
+        ++c->failed;
+        c->err = GetLastError();
+    }
+    return TRUE;
+}
+}  // namespace
+
+void ApplyCaptureExclusion() {
+    typedef BOOL(WINAPI * PFS)(HWND, DWORD);
+    typedef BOOL(WINAPI * PFG)(HWND, DWORD*);
+    static PFS set = reinterpret_cast<PFS>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetWindowDisplayAffinity"));
+    static PFG get = reinterpret_cast<PFG>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetWindowDisplayAffinity"));
+    static int lastWant = -1;
+    static bool failLogged = false;
+    if (!set) return;
+    bool want;
+    {
+        std::lock_guard<std::mutex> lk(g_projMx);
+        want = g_proj.hideSelf;
+    }
+    DWORD build = 0;
+    AudioProcessLoopbackOk(&build);  // the Windows build number
+    if (build && build < 19041) {
+        if (want && lastWant != 2) {
+            LogI(L"Интерфейс", L"«Не показывать окна WVC в захвате» требует Windows 10 2004 или новее (сейчас сборка " +
+                                   std::to_wstring(build) + L") — окна WVC остаются видимыми в захвате");
+            lastWant = 2;
+        }
+        return;
+    }
+    AffCtx c;
+    c.pid = GetCurrentProcessId();
+    c.aff = want ? 0x11 /* WDA_EXCLUDEFROMCAPTURE */ : 0 /* WDA_NONE */;
+    c.set = set;
+    c.get = get;
+    EnumWindows(AffEnum, reinterpret_cast<LPARAM>(&c));
+    if (lastWant != (want ? 1 : 0)) {
+        lastWant = want ? 1 : 0;
+        LogI(L"Интерфейс", want ? L"Окна WVC скрыты из захвата экрана (в камеру и чужую демонстрацию экрана не попадают)"
+                                : L"Окна WVC видны в захвате экрана (настройка выключена)");
+    }
+    if (c.failed && !failLogged) {
+        failLogged = true;
+        LogWinErr(LV_WARN, L"Интерфейс", L"Окно WVC не удалось скрыть из захвата (SetWindowDisplayAffinity)", c.err,
+                  L"оно может попасть в кадр, если находится в захватываемой области");
+    }
+}
+namespace {
+
 // one frame window around r (screen coordinates); returns false when it could not be made
 bool PlaceFrame(FrameWin& f, const Item& it, const RECT& r, int W, int H, std::map<int, bool>& keep, bool monitor) {
     keep[it.uid] = true;
@@ -3711,6 +3786,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         if (wp == kTimerStatus) {
             LogTick();
+            ApplyCaptureExclusion();  // 0.18: new WVC windows (Properties, Settings, log …) within a second
             UiStatus();
             AudioUiTick();
         } else if (wp == kTimerPreview) {
@@ -4293,6 +4369,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int nCmdShow) {
         return 1;
     }
     HangWatchStart(hwnd);  // 0.17: «окно не отвечает 5 с» in the log
+    ApplyCaptureExclusion();  // 0.18: the main window stays out of screen captures (option, default on)
     if (!crashNotice.empty()) {
         SetNote(crashNotice);
         PostMessageW(hwnd, WM_WVC_CRASHNOTE, 0, 0);

@@ -454,7 +454,7 @@ void TextNativeSize(const Item& it, int* w, int* h) {
 }
 
 // premultiplied BGRA picture of the text at `scale`
-static void RasterText(const Item& it, double scale, std::vector<uint8_t>& out, int* ow, int* oh) {
+void RasterText(const Item& it, double scale, std::vector<uint8_t>& out, int* ow, int* oh) {
     int w, h, pad;
     MeasureTextPx(it, scale, &w, &h, &pad);
     const int px = (std::max)(4, static_cast<int>(std::lround(it.textPx * scale)));
@@ -514,7 +514,6 @@ void SetNativeSize(int uid, int w, int h) {
 // ---------------------------------------------------------------------------
 // Renderer
 // ---------------------------------------------------------------------------
-namespace {
 void DrawCardRect(HDC dc, const RECT& rc, const wchar_t* text, std::map<int, HFONT>& fonts) {
     HBRUSH bg = CreateSolidBrush(RGB(30, 32, 38));
     FillRect(dc, &rc, bg);
@@ -539,6 +538,7 @@ void DrawCardRect(HDC dc, const RECT& rc, const wchar_t* text, std::map<int, HFO
     SelectObject(dc, old);
 }
 
+namespace {
 struct MaskEntry {
     std::wstring key;
     std::vector<uint8_t> m;
@@ -730,14 +730,14 @@ private:
                 is.w = is.frame ? is.frame->w : 0;
                 is.h = is.frame ? is.frame->h : 0;
                 if (scaleMode != 0 && is.frame && is.s.Ensure(screenDC, is.w, is.h))
-                    std::memcpy(is.s.bits, is.frame->px.data(), static_cast<size_t>(is.w) * is.h * 4);
+                    std::memcpy(is.s.bits, is.frame->Bgra(), static_cast<size_t>(is.w) * is.h * 4);
             }
             if (!is.w || !is.frame) {
                 v->card = InputMessage(it);
                 return true;
             }
             if (scaleMode == 0) {
-                v->mem = is.frame->px.data();
+                v->mem = is.frame->Bgra();  // 0.18: a raw NV12 / YUY2 picture is converted here, once
                 v->memStride = is.w * 4;
             } else {
                 v->dc = is.s.dc;
@@ -1383,6 +1383,14 @@ static std::shared_ptr<Input> PaceInput(const Scene* sc, int fps, int W, int H) 
 static std::mutex g_statsMx;
 static std::wstring g_statsLine;
 
+// 0.18: CPU time of the whole WVC process (all threads), 100 ns units — «ЦП N%» in the status line
+static uint64_t ProcCpu100ns() {
+    FILETIME c, e, k, u;
+    if (!GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u)) return 0;
+    return ((static_cast<uint64_t>(k.dwHighDateTime) << 32) | k.dwLowDateTime) +
+           ((static_cast<uint64_t>(u.dwHighDateTime) << 32) | u.dwLowDateTime);
+}
+
 std::wstring RenderStatsLine() {
     std::lock_guard<std::mutex> lk(g_statsMx);
     return g_statsLine;
@@ -1415,6 +1423,39 @@ static void RenderLoop(int W, int H, int fps) {
     double composeSum = 0, composeMax = 0, waitSum = 0;
     int composeN = 0, pacedFrames = 0;
     std::shared_ptr<Input> pace;
+    // 0.18: the GPU path (gpu.cpp) and why the CPU path is used when it is not
+    std::unique_ptr<GpuRenderer> gpu;
+    int gpuInitFails = 0, gpuLosses = 0, lastProcMode = -1;
+    ULONGLONG gpuRetryAt = 0, lossWindowAt = 0;
+    std::wstring cpuWhy, pathKey;
+    ULONGLONG cpuT0 = GetTickCount64();
+    uint64_t cpuProc0 = ProcCpu100ns();
+    int cpuPct = 0;
+    const DWORD nCpu = (std::max)(1UL, static_cast<unsigned long>(GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)));
+    // the GPU renderer goes away (setting changed / failure): nothing may keep pointing into its buffers
+    auto dropGpu = [&]() {
+        gpu.reset();
+        rnd.reset(new Renderer());
+        g_gpuOn = false;
+        g_gpuRawFrames = false;
+        haveShownA = false;
+        shownA = nullptr;
+    };
+    auto gpuFail = [&](const std::wstring& err, int procMode) {
+        const ULONGLONG now = GetTickCount64();
+        if (now - lossWindowAt > 60000) {
+            lossWindowAt = now;
+            gpuLosses = 0;
+        }
+        ++gpuLosses;
+        dropGpu();
+        // a new device after 1 s; three failures within a minute in «Авто» -> a minute on the CPU
+        const bool longWait = gpuLosses >= 3 && procMode != 1;
+        gpuRetryAt = now + (longWait ? 60000 : 1000);
+        cpuWhy = L"сбой видеокарты (" + err + L")";
+        LogE(L"Видеокарта", L"Сбой обработки на видеокарте: " + err + L" — кадры собираются на процессоре, видеокарта будет "
+                                                                      L"пересоздана через " + (longWait ? L"1 мин" : L"1 с"));
+    };
     LogI(L"Камера", L"Формат камеры: " + std::to_wstring(W) + L"×" + std::to_wstring(H) + L", " + std::to_wstring(fps) + L" к/с");
     int statsN = 0;
     ULONGLONG camTryAt = GetTickCount64();
@@ -1443,6 +1484,58 @@ static void RenderLoop(int W, int H, int fps) {
             p = ProjSnapshot();
             ver = v;
         }
+        // --- 0.18: GPU or CPU path
+        {
+            const ULONGLONG now = GetTickCount64();
+            if (p.procMode != lastProcMode) {  // the setting changed: try the video card again at once
+                lastProcMode = p.procMode;
+                gpuInitFails = gpuLosses = 0;
+                gpuRetryAt = 0;
+            }
+            const bool wantGpu = p.procMode != 2 && p.scaleMode == 0;
+            if (!wantGpu) {
+                if (gpu) dropGpu();
+                cpuWhy = p.procMode == 2 ? L"выбрано «Процессор» (Настройки → Общие)"
+                                         : L"выбрано масштабирование «GDI, как в 0.12» (Настройки → Видео) — оно бывает только на процессоре";
+            } else if (!gpu && now >= gpuRetryAt) {
+                rnd.reset(new Renderer());  // the CPU renderer's screen duplication closes before the GPU one opens
+                std::unique_ptr<GpuRenderer> g(new GpuRenderer());
+                std::wstring err;
+                bool ok = false;
+                try {
+                    ok = g->Init(W, H, &err);
+                } catch (...) {
+                    err = L"исключение при запуске";
+                }
+                if (ok) {
+                    gpu = std::move(g);
+                    cpuWhy.clear();
+                } else {
+                    g.reset();
+                    ++gpuInitFails;
+                    // «Видеокарта»: try again every 10 s; «Авто»: after 30 s and 2 min, then stay on the CPU
+                    gpuRetryAt = p.procMode == 1 ? now + 10000 : gpuInitFails == 1 ? now + 30000 : gpuInitFails == 2 ? now + 120000 : ~0ull;
+                    cpuWhy = L"видеокарта недоступна: " + err;
+                    LogAt(p.procMode == 1 ? LV_ERR : LV_WARN, L"Видеокарта",
+                          L"Обработка на видеокарте не запустилась: " + err +
+                              (gpuRetryAt == ~0ull ? L" — дальше работаю на процессоре" : L" — пока на процессоре, попробую ещё раз позже"));
+                }
+            }
+            const std::wstring k = gpu ? L"GPU|" + gpu->Adapter() : L"CPU|" + cpuWhy;
+            if (k != pathKey) {
+                pathKey = k;
+                if (gpu) {
+                    LogI(L"Видеокарта", L"Путь обработки: ВИДЕОКАРТА (GPU) — «" + gpu->Adapter() + L"»");
+                    GpuSetPathText(L"видеокарта «" + gpu->Adapter() + L"»");
+                } else {
+                    const std::wstring w = cpuWhy.empty() ? std::wstring(L"видеокарта ещё не готова") : cpuWhy;
+                    LogI(L"Видеокарта", L"Путь обработки: ПРОЦЕССОР (CPU) — " + w);
+                    GpuSetPathText(L"процессор — " + w);
+                }
+            }
+            g_gpuOn = gpu != nullptr;
+            g_gpuRawFrames = gpu != nullptr;
+        }
         ++tick;
         const bool live = g_streaming && !g_paused;
         const Scene* cur = CurSceneC(p);
@@ -1461,16 +1554,22 @@ static void RenderLoop(int W, int H, int fps) {
         if (paced) ++pacedFrames;
         QueryPerformanceCounter(&qn);
         const LONGLONG t0 = qn.QuadPart;
-        if (g_resetCapture.exchange(false) || rnd->screenFails > 15) {
+        const bool resetCap = g_resetCapture.exchange(false);
+        if (resetCap || rnd->screenFails > 15) {
             if (rnd->screenFails > 15)
                 LogW(L"Экран", L"Захват экрана (GDI) не удался 15 раз подряд — пересоздаю (сон, смена разрешения, "
                                L"защищённый рабочий стол UAC?)");
             rnd.reset(new Renderer());
             pauseKey.clear();
+            if (resetCap && gpu) gpu->ResetCapture();
         }
         rnd->scaleMode = p.scaleMode;
         rnd->captureMode = p.captureMode;
         rnd->cap.NewFrame();
+        if (gpu) {
+            gpu->captureMode = p.captureMode;
+            gpu->NewFrame();
+        }
         const bool wantProg = live || g_pubProgram.wantW > 0 || g_pubCanvas.wantW > 0;
         // --- channel A trigger: checked BEFORE the new scene is drawn, so the old picture is still in the buffers
         {
@@ -1482,7 +1581,34 @@ static void RenderLoop(int W, int H, int fps) {
             }
         }
         const uint8_t* progFrame = nullptr;  // BGRA W x H: the scene as the camera sees it (shape + crop)
-        if (wantProg && canvas.Ensure(rnd->screenDC, W, H)) {
+        bool composed = false;
+        const bool pvTick = tick % 2 == 0 || fps <= 30;
+        if (wantProg && gpu) {
+            // 0.18: composed on the video card; transitions / pause / camera channel continue on the read-back picture
+            std::wstring err;
+            const uint8_t* f = nullptr;
+            bool ok = false;
+            try {
+                ok = gpu->Program(cur, p.out, g_pubCanvas.wantW > 0, g_pubProgram.wantW > 0 && pvTick, &f, &err);
+            } catch (...) {
+                err = L"исключение";
+            }
+            if (ok && f) {
+                composed = true;
+                const uint8_t* shown = trA.Step(f, W, H, SceneReady(cur), rnd->screenDC);
+                shownA = shown;
+                haveShownA = shown != nullptr;
+                if (g_pubProgram.wantW > 0 && pvTick) {
+                    if (shown && shown != f) PublishBgra(g_pubProgram, shown, W, H);  // transition in the preview
+                    else gpu->PublishProgramPreview(g_pubProgram);
+                }
+                progFrame = shown;
+            } else {
+                gpuFail(err.empty() ? std::wstring(L"кадр не собран") : err, p.procMode);
+            }
+        }
+        if (composed) {
+        } else if (wantProg && canvas.Ensure(rnd->screenDC, W, H)) {
             rnd->screenFails = 0;
             rnd->RenderScene(cur, canvas, 0, true);
             if (g_pubCanvas.wantW > 0) PublishScaled(g_pubCanvas, canvas, nullptr);
@@ -1516,7 +1642,14 @@ static void RenderLoop(int W, int H, int fps) {
             const double s = (std::min)(static_cast<double>(nw) / W, static_cast<double>(nh) / H);
             nw = (std::max)(8, static_cast<int>(W * s));
             nh = (std::max)(8, static_cast<int>(H * s));
-            if (nextSurf.Ensure(rnd->screenDC, nw, nh)) {
+            if (gpu) {
+                bool ok = false;
+                try {
+                    ok = gpu->Next(nx, nw, nh, g_pubNext);
+                } catch (...) {
+                }
+                if (!ok) gpuFail(L"предпросмотр «Следующего» не собран", p.procMode);
+            } else if (nextSurf.Ensure(rnd->screenDC, nw, nh)) {
                 rnd->RenderScene(nx, nextSurf, 1, true);
                 std::lock_guard<std::mutex> lk(g_pubNext.mx);
                 g_pubNext.px.assign(nextSurf.bits, nextSurf.bits + static_cast<size_t>(nw) * nh * 4);
@@ -1532,7 +1665,14 @@ static void RenderLoop(int W, int H, int fps) {
                 std::lock_guard<std::mutex> lk(g_soloMx);
                 it = g_soloItem;
             }
-            if (soloSurf.Ensure(rnd->screenDC, g_pubSolo.wantW, g_pubSolo.wantH)) {
+            if (gpu) {
+                bool ok = false;
+                try {
+                    ok = gpu->Solo(it, g_pubSolo.wantW, g_pubSolo.wantH, g_pubSolo);
+                } catch (...) {
+                }
+                if (!ok) gpuFail(L"предпросмотр источника не собран", p.procMode);
+            } else if (soloSurf.Ensure(rnd->screenDC, g_pubSolo.wantW, g_pubSolo.wantH)) {
                 rnd->RenderSolo(it, soloSurf);
                 std::lock_guard<std::mutex> lk(g_pubSolo.mx);
                 g_pubSolo.px.assign(soloSurf.bits, soloSurf.bits + static_cast<size_t>(soloSurf.w) * soloSurf.h * 4);
@@ -1588,12 +1728,20 @@ static void RenderLoop(int W, int H, int fps) {
         const ULONGLONG now = GetTickCount64();
         ++frames;
         if (now - fpsT0 >= 1000) {
+            {  // 0.18: CPU load of the WVC process, as Task Manager counts it (share of all logical processors)
+                const uint64_t c1 = ProcCpu100ns();
+                const ULONGLONG dt = now - cpuT0;
+                if (dt > 0) cpuPct = static_cast<int>(std::lround((c1 - cpuProc0) / 100.0 / (static_cast<double>(dt) * nCpu)));
+                cpuT0 = now;
+                cpuProc0 = c1;
+            }
             g_fpsX10 = static_cast<int>(frames * 10000 / (now - fpsT0));
             g_composeAvgX10 = composeN ? static_cast<int>(composeSum / composeN * 10) : 0;
             g_composeMaxX10 = static_cast<int>(composeMax * 10);
             wchar_t b[200];
-            swprintf(b, 200, L"Вывод %.1f к/с из %d · кадр %.1f мс (макс. %.1f)%ls", g_fpsX10 / 10.0, fps, g_composeAvgX10 / 10.0,
-                     g_composeMaxX10 / 10.0, pacedFrames * 2 > frames ? L" · темп по камере" : L"");
+            swprintf(b, 200, L"Вывод %.1f к/с из %d · %ls · ЦП %d%% · кадр %.1f мс (макс. %.1f)%ls", g_fpsX10 / 10.0, fps,
+                     gpu ? L"GPU" : L"CPU", cpuPct, g_composeAvgX10 / 10.0, g_composeMaxX10 / 10.0,
+                     pacedFrames * 2 > frames ? L" · темп по камере" : L"");
             std::wstring line = b;
             // sources of the scene on air
             if (cur)
@@ -1613,7 +1761,8 @@ static void RenderLoop(int W, int H, int fps) {
                 swprintf(b, 200, L" · ожидание камеры %.1f мс/кадр", frames ? waitSum / frames : 0.0);
                 // 0.17: once a minute as «Инфо», every 10 s only in «Подробно»
                 const int lv = (statsN++ % 6 == 0) ? LV_INFO : LV_DEBUG;
-                LogAt(lv, L"Вывод", line + (pacedFrames ? std::wstring(b) : std::wstring()) + L" · экран: " + rnd->cap.Status());
+                LogAt(lv, L"Вывод", line + (pacedFrames ? std::wstring(b) : std::wstring()) + L" · экран: " +
+                                        (gpu ? gpu->Status() : rnd->cap.Status()));
                 if (cur)
                     for (const auto& it : cur->items) {
                         if (!it.visible || it.type != IT_WEBCAM) continue;
@@ -1637,7 +1786,16 @@ static void RenderLoop(int W, int H, int fps) {
             if (spent < periodMs) Sleep(static_cast<DWORD>(periodMs - spent));
         }
         if (!g_cam && !wantProg) Sleep(30);
+        // 0.18: the video card was reset / removed (driver update, sleep, TDR): back to the CPU, a new device soon
+        if (gpu) {
+            std::wstring why;
+            if (gpu->Lost(&why)) gpuFail(why, p.procMode);
+        }
     }
+    gpu.reset();  // WinRT / D3D objects go before COM does
+    rnd.reset();
+    g_gpuOn = false;
+    g_gpuRawFrames = false;
     CoUninitialize();
 }
 

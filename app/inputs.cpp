@@ -27,6 +27,34 @@ static double MeanLuma(const uint8_t* bgra, int w, int h) {
     return n ? sum / n : 0;
 }
 
+// 0.18: raw NV12 / YUY2 frames for the GPU path
+std::atomic<bool> g_gpuRawFrames{false};
+
+const uint8_t* VFrame::Bgra() {
+    std::lock_guard<std::mutex> lk(cvt);
+    if (!bgraOk && raw && w > 0 && h > 0) {
+        px.resize(static_cast<size_t>(w) * h * 4);
+        if (raw == 1)
+            Nv12ToBgraFast(yuv.data(), w, yuv.data() + static_cast<size_t>(w) * h, w, w, h, px.data(), w * 4, bt709, full);
+        else
+            Yuy2ToBgra(yuv.data(), w * 2, w, h, px.data(), w * 4, bt709, full);
+        bgraOk = true;
+    }
+    return px.data();
+}
+
+static double MeanLumaY(const uint8_t* y, int pitch, int w, int h) {
+    const int sx = (std::max)(1, w / 64), sy = (std::max)(1, h / 36);
+    double sum = 0;
+    int n = 0;
+    for (int r = sy / 2; r < h; r += sy)
+        for (int x = sx / 2; x < w; x += sx) {
+            sum += y[static_cast<size_t>(r) * pitch + static_cast<size_t>(x) * (pitch > w ? 2 : 1)];
+            ++n;
+        }
+    return n ? sum / n : 0;
+}
+
 Input::Input() { newFrameEv = CreateEventW(nullptr, FALSE, FALSE, nullptr); }
 Input::~Input() {
     if (newFrameEv) CloseHandle(newFrameEv);
@@ -40,6 +68,8 @@ std::shared_ptr<VFrame> Input::NewFrame(int fw, int fh) {
             f->px.resize(n);
             f->w = fw;
             f->h = fh;
+            f->raw = 0;
+            f->bgraOk = true;
             return f;
         }
     auto f = std::make_shared<VFrame>();
@@ -59,7 +89,9 @@ void Input::PublishFrame(const std::shared_ptr<VFrame>& f) {
         gateStart = GetTickCount64();
     }
     if (gating) {
-        const double l = MeanLuma(f->px.data(), f->w, f->h);
+        const double l = f->raw == 1   ? MeanLumaY(f->yuv.data(), f->w, f->w, f->h)
+                         : f->raw == 2 ? MeanLumaY(f->yuv.data(), f->w * 2, f->w, f->h)
+                                       : MeanLuma(f->px.data(), f->w, f->h);
         const bool steady = gateLuma >= 0 && std::fabs(l - gateLuma) < 255 * 0.02;
         gateStable = steady ? gateStable + 1 : 0;
         gateLuma = l;
@@ -973,7 +1005,24 @@ struct WebcamInput : Input {
                                    std::to_wstring(pitch) + L" байт, буфер " + std::to_wstring(len) +
                                    L") — включите «Совместимое преобразование» в свойствах источника");
         }
-        if (scan0 && (nv12 || yuy2 || sub == MFVideoFormat_RGB32) && std::labs(pitch) >= minPitch) {
+        if (scan0 && (nv12 || yuy2) && g_gpuRawFrames && !(fw & 1) && !(fh & 1) && pitch >= minPitch) {
+            // 0.18: the GPU path converts on the video card — keep the picture as it came (one plain copy)
+            auto f = NewFrame(static_cast<int>(fw), static_cast<int>(fh));
+            const size_t rowB = nv12 ? fw : static_cast<size_t>(fw) * 2;
+            const size_t rows = nv12 ? fh + fh / 2 : fh;
+            f->yuv.resize(rowB * rows);
+            const uint8_t* srcBase = scan0;
+            uint8_t* dstBase = f->yuv.data();
+            ParallelFor(static_cast<int>(rows), [&](int a, int b) {
+                for (int y = a; y < b; ++y)
+                    std::memcpy(dstBase + rowB * y, srcBase + static_cast<size_t>(pitch) * y, rowB);
+            }, 64);
+            f->raw = nv12 ? 1 : 2;
+            f->bt709 = bt709;
+            f->full = full;
+            f->bgraOk = false;
+            PublishFrame(f);
+        } else if (scan0 && (nv12 || yuy2 || sub == MFVideoFormat_RGB32) && std::labs(pitch) >= minPitch) {
             auto f = NewFrame(static_cast<int>(fw), static_cast<int>(fh));
             uint8_t* o = f->px.data();
             const int ow = static_cast<int>(fw) * 4;

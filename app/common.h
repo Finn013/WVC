@@ -1,4 +1,4 @@
-// WVC 0.17 — лёгкая виртуальная камера в стиле OBS: сцены, любое число источников, размещение мышью.
+// WVC 0.18 — лёгкая виртуальная камера в стиле OBS: сцены, любое число источников, размещение мышью.
 // Общие объявления для всех файлов приложения.
 #pragma once
 
@@ -40,8 +40,10 @@
 #include <thread>
 #include <vector>
 
-#define WVC_VERSION L"0.17"
-#define WVC_VERSION_NUM 17  // minor number, for the update check
+#define WVC_VERSION L"0.18"
+#define WVC_VERSION_NUM 18  // minor number, for the update check
+// 0.18: the camera DLL did not change in 0.18 — WVC expects WVCCam.dll 0.17 (no camera reinstall needed)
+#define WVC_DLL_VERSION L"0.17"
 
 template <class T> static inline void SafeRelease(T*& p) {
     if (p) {
@@ -268,6 +270,8 @@ struct Project {
     int outPace = 0;              // 0 follow the webcam / phone when its rate matches, 1 steady timer
     int scaleMode = 0;            // 0 fast resampler (0.13), 1 GDI HALFTONE (as before)
     int captureMode = 0;          // 0 DXGI Desktop Duplication with GDI fallback, 1 GDI only
+    int procMode = 0;             // 0.18 «Обработка»: 0 auto (GPU when possible), 1 GPU, 2 CPU
+    bool hideSelf = true;         // 0.18 «Не показывать WVC в захвате» (WDA_EXCLUDEFROMCAPTURE on WVC's own windows)
     int nextUid = 1;
 };
 
@@ -296,10 +300,19 @@ void ItemFrameKeysToIni(const Item& it, IniDoc* doc, const std::wstring& sec);
 // Inputs (inputs.cpp): webcams, media players and phones, shared by key
 // ---------------------------------------------------------------------------
 // one decoded picture (BGRA top-down); shared between the input thread and the renderer without copies
+// 0.18: while the GPU path runs, a webcam may hand over its NV12 / YUY2 picture as it came (raw != 0); the GPU
+// converts it. Anyone who needs BGRA in memory calls Bgra(): the conversion then happens once, on demand.
 struct VFrame {
-    std::vector<uint8_t> px;
+    std::vector<uint8_t> px;     // BGRA top-down (valid when raw == 0 or after Bgra())
     int w = 0, h = 0;
+    int raw = 0;                 // 0 BGRA in px, 1 NV12 in yuv (Y w*h, then UV w*h/2), 2 YUY2 in yuv (2*w per row)
+    std::vector<uint8_t> yuv;
+    bool bt709 = false, full = false;
+    std::mutex cvt;
+    bool bgraOk = true;
+    const uint8_t* Bgra();       // BGRA pixels (converts a raw picture the first time)
 };
+extern std::atomic<bool> g_gpuRawFrames;  // set by the render thread while the GPU path is on
 
 struct Input {
     Input();
@@ -490,6 +503,9 @@ void TextNativeSize(const Item& it, int* w, int* h);  // at 1080p
 void BuildShapeMask(int w, int h, const ShapeDef& sd, std::vector<uint8_t>& m);
 void ShapeOutline(double w, double h, const ShapeDef& sd, std::vector<std::vector<POINT>>* polys);  // for previews
 void DrawCheckerboard(HDC dc, const RECT& r, int cell);
+// 0.18: shared by the CPU renderer and the GPU path
+void DrawCardRect(HDC dc, const RECT& rc, const wchar_t* text, std::map<int, HFONT>& fonts);  // «no picture» card
+void RasterText(const Item& it, double scale, std::vector<uint8_t>& out, int* ow, int* oh);   // premultiplied BGRA
 
 enum TransKind {
     TR_NONE = 0, TR_DISSOLVE, TR_BLACK, TR_WIPE, TR_PUSH, TR_SOFTWIPE, TR_CIRCLE, TR_CLOCK, TR_ZOOM, TR_BLUR, TR_SLIDE,
@@ -514,6 +530,50 @@ private:
     std::vector<uint16_t> grid;
     Surface out, sa, sb, tiny;
 };
+
+// ---------------------------------------------------------------------------
+// gpu.cpp (0.18): the same compositor on the video card (Direct3D 11). Screen / window pictures stay on the GPU
+// (DXGI Desktop Duplication, Windows Graphics Capture), webcam / phone / media pictures are uploaded once per new
+// frame; crop, scale, rotation, mirror, shapes, opacity, output shape and background are drawn by shaders into one
+// output texture, read back once per frame (double-buffered, one frame late, no stall) for the camera.
+// Transitions, pause and the camera channel keep working on that read-back picture, exactly as on the CPU path.
+// Every method runs on the render thread. Any failure -> the caller deletes it and uses the CPU renderer.
+// ---------------------------------------------------------------------------
+struct Published;
+class GpuRenderer {
+public:
+    GpuRenderer();
+    ~GpuRenderer();
+    bool Init(int W, int H, std::wstring* why);  // false: no usable video card (why says what)
+    std::wstring Adapter() const;                // «NVIDIA GeForce …» (for the status line and the log)
+    bool Lost(std::wstring* why);                // device removed / reset: delete this object, make a new one
+    void NewFrame();
+    // the scene as the camera sees it (output crop + shape), W x H BGRA. The pointer stays valid until the next Program().
+    bool Program(const Scene* sc, const OutputCfg& o, bool canvasPv, bool programPv, const uint8_t** frame, std::wstring* why);
+    void PublishProgramPreview(Published& pub);  // the last read-back preview of the program (scene + output shape)
+    bool Next(const Scene* sc, int w, int h, Published& pub);
+    bool Solo(const Item& it, int w, int h, Published& pub);
+    std::wstring Status() const;  // screen capture / window capture state, for the log
+    void ResetCapture();          // monitors changed (WM_DISPLAYCHANGE, sleep): duplicate them again
+    int captureMode = 0;          // Project::captureMode (1 = GDI only)
+
+private:
+    struct Impl;
+    Impl* d;
+};
+extern std::atomic<bool> g_gpuOn;                // the render thread composes on the video card right now
+std::wstring GpuPathText();                      // «Видеокарта: NVIDIA …» / «Процессор: причина» (Settings → Общие)
+void GpuSetPathText(const std::wstring& t);      // render thread
+// wgc.cpp (0.18): Windows Graphics Capture of one window into a texture of the GPU renderer's device
+struct WgcCap;
+bool WgcAvailable(std::wstring* why);
+WgcCap* WgcOpen(void* d3dDevice, HWND hwnd, std::wstring* why);  // ID3D11Device*
+void WgcClose(WgcCap* c);
+// newest picture of the window: *srv (ID3D11ShaderResourceView*, owned by the capture) valid until the next call.
+// false + *failed: the capture broke (window closed …) — close it and use PrintWindow.
+bool WgcFrame(WgcCap* c, void** srv, int* w, int* h, bool* failed, std::wstring* why);
+// ui_main.cpp (0.18): «Не показывать WVC в захвате» for every WVC window (the frames are always hidden)
+void ApplyCaptureExclusion();
 
 struct Published {
     std::mutex mx;
