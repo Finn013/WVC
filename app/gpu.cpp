@@ -1140,9 +1140,9 @@ struct GpuRenderer::Impl {
                     if (w > maxDim || h > maxDim) {  // a huge picture: smaller texture, same proportions
                         const double s = (std::min)(static_cast<double>(maxDim) / w, static_cast<double>(maxDim) / h);
                         const int tw = (std::max)(1, static_cast<int>(w * s)), th = (std::max)(1, static_cast<int>(h * s));
-                        std::vector<uint8_t> small(static_cast<size_t>(tw) * th * 4);
-                        ResampleBgra(px.data(), w * 4, w, h, 0, 0, w, h, small.data(), tw * 4, tw, th, false);
-                        p.ok = MakeStatic(p.tex, tw, th, DXGI_FORMAT_B8G8R8A8_UNORM, small.data(), tw * 4);
+                        std::vector<uint8_t> shrunk(static_cast<size_t>(tw) * th * 4);
+                        ResampleBgra(px.data(), w * 4, w, h, 0, 0, w, h, shrunk.data(), tw * 4, tw, th, false);
+                        p.ok = MakeStatic(p.tex, tw, th, DXGI_FORMAT_B8G8R8A8_UNORM, shrunk.data(), tw * 4);
                     } else {
                         p.ok = MakeStatic(p.tex, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, px.data(), w * 4);
                     }
