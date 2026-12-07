@@ -33,17 +33,55 @@ inline uint8_t Clip(int v) { return static_cast<uint8_t>(v < 0 ? 0 : v > 255 ? 2
 }
 }  // namespace
 
+// 0.18.1: the decoder calls are wrapped so an access violation inside msmpeg2vdec.dll does not take WVC down
+// (heap corruption is fail-fast and cannot be caught — that is why the sample ownership below must be exact).
+// No C++ objects with destructors in these two functions (MSVC: __try needs that).
+static HRESULT GuardedProcessOutput(IMFTransform* t, MFT_OUTPUT_DATA_BUFFER* ob, DWORD* status, bool* fault) {
+#if defined(_MSC_VER)
+    __try {
+        return t->ProcessOutput(0, 1, ob, status);
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION || GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR
+                    ? EXCEPTION_EXECUTE_HANDLER
+                    : EXCEPTION_CONTINUE_SEARCH) {
+        *fault = true;
+        return E_UNEXPECTED;
+    }
+#else
+    (void)fault;
+    return t->ProcessOutput(0, 1, ob, status);
+#endif
+}
+
+static HRESULT GuardedProcessInput(IMFTransform* t, IMFSample* in, bool* fault) {
+#if defined(_MSC_VER)
+    __try {
+        return t->ProcessInput(0, in, 0);
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION || GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR
+                    ? EXCEPTION_EXECUTE_HANDLER
+                    : EXCEPTION_CONTINUE_SEARCH) {
+        *fault = true;
+        return E_UNEXPECTED;
+    }
+#else
+    (void)fault;
+    return t->ProcessInput(0, in, 0);
+#endif
+}
+
 struct H264Decoder::Impl {
     IMFTransform* t = nullptr;
-    UINT32 fw = 0, fh = 0;      // coded frame size (e.g. 1920 x 1088)
+    UINT32 fw = 0, fh = 0;      // coded frame size (e.g. 1920 x 1088: the height is rounded up to 16)
     UINT32 vw = 0, vh = 0;      // visible size
     LONG stride = 0;
     DWORD outSize = 0;
     bool provides = false;
     bool outSet = false;
+    UINT32 lastW = 0, lastH = 0;  // the last picture size logged
 
     bool SetOutput() {
         outSet = false;
+        fw = fh = vw = vh = 0;
+        stride = 0;
         for (DWORD i = 0;; ++i) {
             IMFMediaType* mt = nullptr;
             if (FAILED(t->GetOutputAvailableType(0, i, &mt))) break;
@@ -59,14 +97,17 @@ struct H264Decoder::Impl {
                     UINT32 got = 0;
                     if (SUCCEEDED(mt->GetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE, reinterpret_cast<UINT8*>(&area),
                                               sizeof(area), &got)) &&
-                        got == sizeof(area) && area.Area.cx > 0 && area.Area.cy > 0) {
+                        got == sizeof(area) && area.Area.cx > 0 && area.Area.cy > 0 && area.OffsetX.value == 0 &&
+                        area.OffsetY.value == 0 && static_cast<UINT32>(area.Area.cx) <= fw &&
+                        static_cast<UINT32>(area.Area.cy) <= fh) {
                         vw = static_cast<UINT32>(area.Area.cx);
                         vh = static_cast<UINT32>(area.Area.cy);
                     }
                     UINT32 st = 0;
                     stride = SUCCEEDED(mt->GetUINT32(MF_MT_DEFAULT_STRIDE, &st)) ? static_cast<LONG>(st)
                                                                                  : static_cast<LONG>(fw);
-                    outSet = true;
+                    if (stride < static_cast<LONG>(fw)) stride = static_cast<LONG>(fw);
+                    outSet = fw >= 2 && fh >= 2 && fw <= 8192 && fh <= 8192;
                 }
                 mt->Release();
                 if (outSet) break;
@@ -81,12 +122,68 @@ struct H264Decoder::Impl {
         }
         return outSet;
     }
+
+    // NV12 picture of the current output type -> BGRA (visible part). Every size is checked against the buffer.
+    bool Copy(IMFSample* res, std::vector<uint8_t>* outPx, int* ow, int* oh) {
+        if (!outSet || vw < 2 || vh < 2 || vw > fw || vh > fh) return false;
+        IMFMediaBuffer* mb = nullptr;
+        if (FAILED(res->ConvertToContiguousBuffer(&mb)) || !mb) return false;
+        bool ok = false;
+        IMF2DBuffer* b2 = nullptr;
+        BYTE* scan0 = nullptr;
+        LONG pitch = 0;
+        bool l2 = false, l1 = false;
+        size_t avail = 0;  // bytes readable from scan0
+        if (SUCCEEDED(mb->QueryInterface(IID_PPV_ARGS(&b2))) && b2) {
+            DWORD contiguous = 0;
+            b2->GetContiguousLength(&contiguous);
+            if (SUCCEEDED(b2->Lock2D(&scan0, &pitch))) {
+                l2 = true;
+                // a 2D buffer holds rows of «pitch» bytes; the contiguous length is width-packed, so the real size is
+                // pitch * (coded height * 3 / 2) — as long as the pitch is the plane's, which Lock2D guarantees
+                avail = pitch > 0 ? static_cast<size_t>(pitch) * fh * 3 / 2 : 0;
+                if (contiguous && static_cast<size_t>(contiguous) < static_cast<size_t>(fw) * fh * 3 / 2) avail = 0;
+            }
+        }
+        if (!l2) {
+            BYTE* raw = nullptr;
+            DWORD maxLen = 0, len = 0;
+            if (SUCCEEDED(mb->Lock(&raw, &maxLen, &len))) {
+                l1 = true;
+                scan0 = raw;
+                pitch = stride > 0 ? stride : static_cast<LONG>(fw);
+                avail = (std::min)(len ? len : maxLen, maxLen ? maxLen : len);
+            }
+        }
+        const size_t need = pitch > 0 ? static_cast<size_t>(pitch) * fh + static_cast<size_t>(pitch) * ((vh + 1) / 2) : 0;
+        if (scan0 && pitch >= static_cast<LONG>(vw) && need && avail >= need) {
+            const int w = static_cast<int>(vw) & ~1, h = static_cast<int>(vh) & ~1;
+            outPx->resize(static_cast<size_t>(w) * h * 4);
+            Nv12ToBgraFast(scan0, pitch, scan0 + static_cast<size_t>(pitch) * fh, pitch, w, h, outPx->data(), w * 4, false,
+                           false);
+            *ow = w;
+            *oh = h;
+            ok = true;
+        } else if (scan0 && !badBufLogged) {
+            badBufLogged = true;
+            LogW(L"Телефон", L"Декодер H.264: кадр пропущен — буфер меньше картинки (кадр " + std::to_wstring(fw) + L"×" +
+                                 std::to_wstring(fh) + L", видимая часть " + std::to_wstring(vw) + L"×" +
+                                 std::to_wstring(vh) + L", строка " + std::to_wstring(pitch) + L" байт, в буфере " +
+                                 std::to_wstring(avail) + L" байт)");
+        }
+        if (l2) b2->Unlock2D();
+        if (l1) mb->Unlock();
+        SafeRelease(b2);
+        mb->Release();
+        return ok;
+    }
+    bool badBufLogged = false;
 };
 
 H264Decoder::H264Decoder() : d(new Impl) {}
 
 H264Decoder::~H264Decoder() {
-    if (d->t) {
+    if (d->t && !broken) {
         d->t->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
         d->t->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
     }
@@ -141,12 +238,12 @@ bool H264Decoder::Init() {
 }
 
 void H264Decoder::Reset() {
-    if (d->t) d->t->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+    if (d->t && !broken) d->t->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
 }
 
 bool H264Decoder::Decode(const uint8_t* data, size_t n, int64_t pts, std::vector<uint8_t>* outPx, int* ow, int* oh,
                          bool wantPicture) {
-    if (!d->t || !data || !n) return false;
+    if (!d->t || broken || !data || !n || n > (64u << 20)) return false;
     IMFSample* in = nullptr;
     IMFMediaBuffer* buf = nullptr;
     if (FAILED(MFCreateSample(&in)) || FAILED(MFCreateMemoryBuffer(static_cast<DWORD>(n), &buf))) {
@@ -155,98 +252,93 @@ bool H264Decoder::Decode(const uint8_t* data, size_t n, int64_t pts, std::vector
         return false;
     }
     BYTE* p = nullptr;
-    if (SUCCEEDED(buf->Lock(&p, nullptr, nullptr))) {
-        std::memcpy(p, data, n);
-        buf->Unlock();
+    DWORD maxLen = 0;
+    if (FAILED(buf->Lock(&p, &maxLen, nullptr)) || !p || maxLen < n) {
+        if (p) buf->Unlock();
+        buf->Release();
+        in->Release();
+        return false;
     }
+    std::memcpy(p, data, n);
+    buf->Unlock();
     buf->SetCurrentLength(static_cast<DWORD>(n));
     in->AddBuffer(buf);
     in->SetSampleTime(pts);
     in->SetSampleDuration(333333);
     buf->Release();
 
-    bool got = false;
+    bool got = false, fault = false;
+    // Sample ownership (0.18.1 — the cause of the 0.18 crash): a sample WVC allocates is released exactly once,
+    // here; a sample the decoder allocated (PROVIDES_SAMPLES) comes back in ob.pSample with one reference that is
+    // ours. 0.11–0.18 released WVC's own sample twice on «need more input» / «stream change» (after SafeRelease the
+    // comparison was with nullptr), so a freed MF sample was touched on every frame: heap corruption inside
+    // msmpeg2vdec.dll (0xC0000374) or a hang.
     auto drain = [&]() {
-        for (int guard = 0; guard < 8; ++guard) {
+        for (int guard = 0; guard < 8 && !fault; ++guard) {
             if (!d->outSet && !d->SetOutput()) return;
             MFT_OUTPUT_DATA_BUFFER ob{};
-            IMFSample* os = nullptr;
+            IMFSample* own = nullptr;  // allocated by WVC
             if (!d->provides) {
                 IMFMediaBuffer* mb = nullptr;
-                const DWORD sz = d->outSize ? d->outSize : d->fw * d->fh * 3 / 2 + 4096;
-                if (FAILED(MFCreateSample(&os)) || FAILED(MFCreateMemoryBuffer(sz, &mb))) {
-                    SafeRelease(os);
+                const DWORD minSz = static_cast<DWORD>(static_cast<size_t>(d->stride > 0 ? d->stride : d->fw) * d->fh * 3 / 2);
+                const DWORD sz = (std::max)(d->outSize, minSz) + 4096;
+                if (FAILED(MFCreateSample(&own)) || FAILED(MFCreateMemoryBuffer(sz, &mb))) {
+                    SafeRelease(own);
                     SafeRelease(mb);
                     return;
                 }
-                os->AddBuffer(mb);
+                own->AddBuffer(mb);
                 mb->Release();
-                ob.pSample = os;
+                ob.pSample = own;
             }
             DWORD status = 0;
-            const HRESULT hr = d->t->ProcessOutput(0, 1, &ob, &status);
-            if (ob.pEvents) ob.pEvents->Release();
-            if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
-                SafeRelease(os);
-                if (ob.pSample && ob.pSample != os) ob.pSample->Release();
-                return;
+            const HRESULT hr = GuardedProcessOutput(d->t, &ob, &status, &fault);
+            if (ob.pEvents) {
+                ob.pEvents->Release();
+                ob.pEvents = nullptr;
             }
-            if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
-                SafeRelease(os);
-                if (ob.pSample && ob.pSample != os) ob.pSample->Release();
-                d->SetOutput();
-                continue;
-            }
-            if (FAILED(hr)) {
+            // the decoder's own sample (only when it provides them and gave one back)
+            IMFSample* theirs = (ob.pSample && ob.pSample != own) ? ob.pSample : nullptr;
+            IMFSample* res = own ? own : theirs;
+            if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT || hr == MF_E_TRANSFORM_STREAM_CHANGE || FAILED(hr) || fault) {
+                SafeRelease(theirs);
+                SafeRelease(own);
+                if (fault) return;
+                if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) return;
+                if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+                    ++streamChanges;
+                    const UINT32 ow0 = d->vw, oh0 = d->vh;
+                    if (!d->SetOutput()) {
+                        if (++errors == 1) LogW(L"Телефон", L"Декодер H.264: новый формат кадра не принят (смена разрешения)");
+                        return;
+                    }
+                    if (ow0 && (ow0 != d->vw || oh0 != d->vh))
+                        LogI(L"Телефон", L"Телефон: размер кадра H.264 сменился: " + std::to_wstring(ow0) + L"×" +
+                                             std::to_wstring(oh0) + L" → " + std::to_wstring(d->vw) + L"×" +
+                                             std::to_wstring(d->vh));
+                    continue;
+                }
                 if (++errors == 1) LogHr(LV_WARN, L"Телефон", L"Декодер H.264: кадр не декодирован (ProcessOutput)", hr);
-                SafeRelease(os);
-                if (ob.pSample && ob.pSample != os) ob.pSample->Release();
                 return;
             }
             errors = 0;
-            IMFSample* res = ob.pSample;
-            if (res && wantPicture && d->vw && d->vh) {
-                IMFMediaBuffer* mb = nullptr;
-                if (SUCCEEDED(res->ConvertToContiguousBuffer(&mb))) {
-                    IMF2DBuffer* b2 = nullptr;
-                    BYTE* scan0 = nullptr;
-                    LONG pitch = 0;
-                    BYTE* raw = nullptr;
-                    DWORD len = 0;
-                    bool l2 = false, l1 = false;
-                    if (SUCCEEDED(mb->QueryInterface(IID_PPV_ARGS(&b2))) && SUCCEEDED(b2->Lock2D(&scan0, &pitch))) {
-                        l2 = true;
-                    } else if (SUCCEEDED(mb->Lock(&raw, nullptr, &len))) {
-                        l1 = true;
-                        scan0 = raw;
-                        pitch = d->stride > 0 ? d->stride : static_cast<LONG>(d->fw);
-                        if (len < static_cast<DWORD>(pitch) * d->fh * 3 / 2) scan0 = nullptr;
-                    }
-                    if (scan0 && pitch > 0) {
-                        const int w = static_cast<int>(d->vw) & ~1, h = static_cast<int>(d->vh) & ~1;
-                        outPx->resize(static_cast<size_t>(w) * h * 4);
-                        Nv12ToBgraFast(scan0, pitch, scan0 + static_cast<size_t>(pitch) * d->fh, pitch, w, h, outPx->data(), w * 4, false,
-                                       false);
-                        *ow = w;
-                        *oh = h;
-                        got = true;
-                    }
-                    if (l2) b2->Unlock2D();
-                    if (l1) mb->Unlock();
-                    SafeRelease(b2);
-                    mb->Release();
-                }
-            }
-            if (res) res->Release();
+            if (res && wantPicture && d->Copy(res, outPx, ow, oh)) got = true;
+            SafeRelease(theirs);
+            SafeRelease(own);
         }
     };
-    HRESULT hr = d->t->ProcessInput(0, in, 0);
-    if (hr == MF_E_NOTACCEPTING) {
+    HRESULT hr = GuardedProcessInput(d->t, in, &fault);
+    if (hr == MF_E_NOTACCEPTING && !fault) {
         drain();
-        hr = d->t->ProcessInput(0, in, 0);
+        if (!fault) hr = GuardedProcessInput(d->t, in, &fault);
     }
-    if (FAILED(hr) && ++errors == 1) LogHr(LV_WARN, L"Телефон", L"Декодер H.264: кадр не принят (ProcessInput)", hr);
+    if (FAILED(hr) && !fault && ++errors == 1) LogHr(LV_WARN, L"Телефон", L"Декодер H.264: кадр не принят (ProcessInput)", hr);
     in->Release();
-    drain();
+    if (!fault) drain();
+    if (fault) {
+        broken = true;
+        LogE(L"Телефон", L"Декодер H.264 Windows (msmpeg2vdec.dll) сбойнул на кадре — декодер отключён, телефон "
+                         L"переключается на JPEG");
+    }
     return got;
 }

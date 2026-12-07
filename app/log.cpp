@@ -1,7 +1,7 @@
 // WVC 0.17: the log of the whole program.
 // Every line: "2026-12-07 14:26:00.123 ИНФО     [Камера] text". Levels: ОШИБКА / ПРЕДУПР / ИНФО / ПОДРОБНО («Подробно» is
 // written only when switched on in the log window). The same line repeated within 10 s is written once and then
-// «… повторилось N раз за 10 с». Recent lines stay in memory for «Справка → Журнал»; the file is wvc.log next to
+// «… повторилось N раз за 10 с»; 0.18.1: a line repeating for over a minute gets one summary per 5 min. Recent lines stay in memory for «Справка → Журнал»; the file is wvc.log next to
 // WVC.exe (UTF-8, rotated to wvc.log.1 at ~1 MB; when the folder is read-only: %LOCALAPPDATA%\WVC\wvc.log).
 // The camera DLL (inside Zoom / Telegram / browsers) writes %LOCALAPPDATA%\WVC\camera-dll.log in the same format;
 // the log window shows both, merged by time.
@@ -16,7 +16,10 @@ struct LogEntry {
     std::wstring line;  // the whole formatted line
 };
 struct Rep {
-    ULONGLONG first = 0;
+    ULONGLONG first = 0;   // start of the current counting window
+    ULONGLONG streak = 0;  // 0.18.1: when this line started repeating
+    ULONGLONG last = 0;    // its last occurrence
+    bool longMode = false; // repeating for over a minute: one summary per 5 min
     unsigned n = 0;
     int lv = LV_INFO;
     std::wstring mod, msg;
@@ -32,6 +35,9 @@ std::atomic<int> g_newErrors{0};        // errors since the log window was last 
 const size_t kMaxLines = 5000;
 const long long kMaxBytes = 1024 * 1024;
 const ULONGLONG kRepeatMs = 10000;
+const ULONGLONG kLongAfterMs = 60000;     // 0.18.1: after 1 min of the same line …
+const ULONGLONG kLongRepeatMs = 300000;   // … a summary every 5 min instead of every 10 s
+const ULONGLONG kStreakIdleMs = 120000;   // 2 min without it: the next one is written in full again
 
 std::wstring ResolvePath() {
     std::wstring p = ExeDir() + L"\\wvc.log";
@@ -104,17 +110,36 @@ std::wstring Short(const std::wstring& s, size_t n) { return s.size() > n ? s.su
 
 void FlushRepsLocked(ULONGLONG now, bool all) {
     for (auto it = g_reps.begin(); it != g_reps.end();) {
-        if (!all && now - it->second.first < kRepeatMs) {
+        Rep& r = it->second;
+        const ULONGLONG window = r.longMode ? kLongRepeatMs : kRepeatMs;
+        if (!all && now - r.first < window) {
             ++it;
             continue;
         }
-        const Rep& r = it->second;
         if (r.n) {
-            const unsigned secs = static_cast<unsigned>((std::max<ULONGLONG>)(1, (now - r.first + 500) / 1000));
-            EmitLocked(r.lv, r.mod, L"… повторилось " + std::to_wstring(r.n) + L" раз за " +
-                                        std::to_wstring((std::min)(secs, 10u)) + L" с: " + Short(r.msg, 140));
+            const ULONGLONG span = (std::max<ULONGLONG>)(1000, (std::min)(now, r.last + 1) - r.first);
+            if (r.longMode) {
+                const unsigned mins = static_cast<unsigned>((now - r.streak + 30000) / 60000);
+                EmitLocked(r.lv, r.mod, L"… повторяется уже " + std::to_wstring(mins) + L" мин: ещё " +
+                                            std::to_wstring(r.n) + L" раз за " +
+                                            std::to_wstring(static_cast<unsigned>((span + 30000) / 60000)) +
+                                            L" мин (сводка раз в 5 мин): " + Short(r.msg, 140));
+            } else {
+                EmitLocked(r.lv, r.mod, L"… повторилось " + std::to_wstring(r.n) + L" раз за " +
+                                            std::to_wstring(static_cast<unsigned>((span + 500) / 1000)) + L" с: " +
+                                            Short(r.msg, 140));
+            }
         }
-        it = g_reps.erase(it);
+        const ULONGLONG idle = (r.lv == LV_ERR || r.lv == LV_WARN) ? kStreakIdleMs : 30000;
+        if (all || now - r.last > idle) {
+            it = g_reps.erase(it);
+            continue;
+        }
+        // still repeating: keep counting (the line itself is not written again)
+        r.n = 0;
+        r.first = now;
+        if (now - r.streak >= kLongAfterMs) r.longMode = true;
+        ++it;
     }
 }
 
@@ -153,11 +178,14 @@ void LogAt(int lv, const wchar_t* mod, const std::wstring& m) {
     auto it = g_reps.find(key);
     if (it != g_reps.end()) {
         ++it->second.n;
+        it->second.last = now;
         return;
     }
-    if (g_reps.size() > 300) FlushRepsLocked(now, true);
+    if (g_reps.size() > 600) FlushRepsLocked(now, true);
     Rep r;
     r.first = now;
+    r.streak = now;
+    r.last = now;
     r.lv = lv;
     r.mod = md;
     r.msg = m;

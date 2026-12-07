@@ -3804,7 +3804,8 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             FollowTick();
         } else if (wp == kTimerDevices) {
             KillTimer(hwnd, kTimerDevices);
-            EnumWebcams();  // 0.17: logs cameras plugged in / out
+            EnumWebcams();     // 0.17: logs cameras plugged in / out
+            CamRelinkCheck();  // 0.18.1: a camera on another USB port: its sources follow it
         }
         return 0;
     case WM_DEVICECHANGE:
@@ -4266,7 +4267,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int nCmdShow) {
     if (!LoadCameraDll())
         LogE(L"Камера", L"Не загрузился WVCCam.dll рядом с WVC.exe — распакуйте WVC.zip целиком (антивирус мог удалить файл)");
     RenderStart();  // the camera exists while WVC runs; Start / Stop only switch the picture
-    EnumWebcams();  // 0.17: the list of cameras goes to the log once
+    EnumWebcams();     // 0.17: the list of cameras goes to the log once
+    CamRelinkCheck();  // 0.18.1: saved camera links from another USB port -> the same camera now
 
     {
         const int sdpi = static_cast<int>(GetDpiForSystem());

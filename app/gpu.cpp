@@ -236,6 +236,7 @@ struct GpuRenderer::Impl {
     std::map<int, HFONT> fonts;
     std::vector<GDup> dups;
     std::unique_ptr<ScreenCapture> otherCap;  // monitors driven by another video card (read back there, uploaded here)
+    std::map<std::wstring, std::wstring> otherPath;  // 0.18.1: area -> "DXGI" / "GDI" last logged
     CursorTex cursor;
     HDC screenDC = nullptr;
     Surface grab, cardS;
@@ -977,7 +978,20 @@ struct GpuRenderer::Impl {
             }
             if (!ours && otherCap) {  // a monitor on another video card: DXGI there, read back, uploaded here
                 int stride = 0;
-                if (const uint8_t* p = otherCap->View(r, &stride)) {
+                const uint8_t* p = otherCap->View(r, &stride);
+                {  // 0.18.1: the path of each such monitor, once per change
+                    const std::wstring path = p ? L"DXGI" : L"GDI";
+                    const std::wstring k = RectText(r);
+                    auto& was = otherPath[k];
+                    if (was != path && (p || otherCap->Settled(r))) {
+                        was = path;
+                        LogI(L"Экран", p ? L"Область " + k + L" на мониторе другой видеокарты: DXGI на её собственном "
+                                                L"устройстве, нужная часть копируется на «" + adapterName + L"»"
+                                         : L"Область " + k + L" на мониторе другой видеокарты: через GDI (" +
+                                               otherCap->WhyFor(r) + L")");
+                    }
+                }
+                if (p) {
                     v->cpu = 2;
                     v->mem = p;
                     v->stride = stride;
@@ -1254,8 +1268,9 @@ struct GpuRenderer::Impl {
         if (v.cpu == 1) {
             if (!grab.Ensure(screenDC, gw, gh)) return false;
             if (!BitBlt(grab.dc, 0, 0, gw, gh, v.dc, static_cast<int>(v.dcX) + gx0, static_cast<int>(v.dcY) + gy0, SRCCOPY)) {
-                if (++screenFails == 15)
-                    LogW(L"Видеокарта", L"Захват экрана через GDI не удался 15 раз подряд (сон, смена разрешения, UAC?)");
+                if (++screenFails == 15 && !BusyWithUac())
+                    LogW(L"Экран", L"Захват экрана через GDI не удался 15 раз подряд (сон, смена разрешения, "
+                                   L"защищённый рабочий стол?)");
             } else {
                 screenFails = 0;
             }
@@ -1692,6 +1707,10 @@ bool GpuRenderer::Lost(std::wstring* why) {
 
 void GpuRenderer::NewFrame() {
     ++d->frame;
+    // 0.18.1: monitors on another video card (ScreenCapture on that card's own device). Without this its frame
+    // counter never moved: after the very first AcquireNextFrame (often «no frame yet») it never asked again, and the
+    // monitor stayed on GDI for the whole session.
+    if (d->otherCap) d->otherCap->NewFrame();
     d->captureMode = captureMode;
     d->Prune();
 }
@@ -1758,6 +1777,12 @@ std::wstring GpuRenderer::Status() const {
         swprintf(b, 96, L"; монитор %ldx%ld: ", m.rc.right - m.rc.left, m.rc.bottom - m.rc.top);
         t += b;
         t += m.dup ? L"DXGI на видеокарте" : m.why.empty() ? L"не используется" : L"GDI (" + m.why + L")";
+    }
+    if (d->otherCap) {  // 0.18.1: monitors of the other video card(s)
+        std::vector<RECT> skip;
+        for (const auto& m : d->dups) skip.push_back(m.rc);
+        const std::wstring o = d->otherCap->Status(&skip);
+        if (!o.empty()) t += L"; " + o;
     }
     if (d->wgcActive) t += L"; окон через WGC: " + std::to_wstring(d->wgcActive);
     if (d->pwActive) t += L"; окон через PrintWindow: " + std::to_wstring(d->pwActive);

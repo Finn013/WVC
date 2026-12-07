@@ -384,8 +384,20 @@ static std::wstring DsFourcc(const GUID& g) {
 
 // DirectShow's view of the same device (matched by its DevicePath = the Media Foundation symbolic link):
 // IAMStreamConfig::GetStreamCaps, VIDEO_STREAM_CONFIG_CAPS.MinFrameInterval = the fastest rate of a format
-static std::vector<CamMode> DsProbe(const std::wstring& link) {
+// 0.18.1: Media Foundation links name the camera interface ({e5323777-…} KSCATEGORY_VIDEO_CAMERA), DirectShow's
+// DevicePath the capture interface ({65e8773d-…}): the same device, other class GUID — compare the device part only
+static std::wstring DevInstancePart(const std::wstring& path) {
+    std::wstring l = path;
+    for (auto& ch : l) ch = static_cast<wchar_t>(towlower(ch));
+    const size_t g = l.find(L"#{");
+    if (g != std::wstring::npos) l = l.substr(0, g);
+    if (l.rfind(L"\\\\?\\", 0) == 0) l = l.substr(4);
+    return l;
+}
+
+static std::vector<CamMode> DsProbe(const std::wstring& link, const std::wstring& camName) {
     std::vector<CamMode> out;
+    const std::wstring want = DevInstancePart(link);
     ICreateDevEnum* de = nullptr;
     IEnumMoniker* em = nullptr;
     if (FAILED(CoCreateInstance(CLSID_SystemDeviceEnum, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&de)))) return out;
@@ -393,16 +405,54 @@ static std::vector<CamMode> DsProbe(const std::wstring& link) {
         de->Release();
         return out;
     }
-    IMoniker* mk = nullptr;
-    bool found = false;
-    while (!found && em->Next(1, &mk, nullptr) == S_OK) {
-        IPropertyBag* bag = nullptr;
-        if (SUCCEEDED(mk->BindToStorage(nullptr, nullptr, IID_PPV_ARGS(&bag)))) {
-            VARIANT v;
-            VariantInit(&v);
-            if (SUCCEEDED(bag->Read(L"DevicePath", &v, nullptr)) && v.vt == VT_BSTR && v.bstrVal &&
-                _wcsicmp(v.bstrVal, link.c_str()) == 0) {
-                found = true;
+    // pass 0: by the device path (exact, then the device part); pass 1: by the name when exactly one camera has it
+    IMoniker* pick = nullptr;
+    {
+        std::vector<IMoniker*> all;
+        std::vector<std::wstring> paths, names;
+        IMoniker* m0 = nullptr;
+        while (em->Next(1, &m0, nullptr) == S_OK) {
+            std::wstring dp, fn;
+            IPropertyBag* bag = nullptr;
+            if (SUCCEEDED(m0->BindToStorage(nullptr, nullptr, IID_PPV_ARGS(&bag)))) {
+                VARIANT v;
+                VariantInit(&v);
+                if (SUCCEEDED(bag->Read(L"DevicePath", &v, nullptr)) && v.vt == VT_BSTR && v.bstrVal) dp = v.bstrVal;
+                VariantClear(&v);
+                VariantInit(&v);
+                if (SUCCEEDED(bag->Read(L"FriendlyName", &v, nullptr)) && v.vt == VT_BSTR && v.bstrVal) fn = v.bstrVal;
+                VariantClear(&v);
+                bag->Release();
+            }
+            all.push_back(m0);
+            paths.push_back(dp);
+            names.push_back(fn);
+        }
+        int at = -1;
+        for (size_t i = 0; i < all.size() && at < 0; ++i)
+            if (_wcsicmp(paths[i].c_str(), link.c_str()) == 0) at = static_cast<int>(i);
+        for (size_t i = 0; i < all.size() && at < 0; ++i)
+            if (!want.empty() && !paths[i].empty() && DevInstancePart(paths[i]) == want) at = static_cast<int>(i);
+        if (at < 0 && !camName.empty()) {
+            int same = 0;
+            for (size_t i = 0; i < all.size(); ++i)
+                if (_wcsicmp(names[i].c_str(), camName.c_str()) == 0) {
+                    ++same;
+                    at = static_cast<int>(i);
+                }
+            if (same != 1) at = -1;
+        }
+        for (size_t i = 0; i < all.size(); ++i) {
+            if (static_cast<int>(i) == at) pick = all[i];
+            else all[i]->Release();
+        }
+    }
+    static const GUID kPropSetPin = {0x9b00f101, 0x1567, 0x11d1, {0xb3, 0xf1, 0x00, 0xaa, 0x00, 0x37, 0x61, 0xc5}};
+    static const GUID kPinCatStill = {0xfb6c428a, 0x0353, 0x11d1, {0x90, 0x5f, 0x00, 0x00, 0xc0, 0xcc, 0x16, 0xba}};
+    IMoniker* mk = pick;
+    if (mk) {
+        {
+            {
                 IBaseFilter* flt = nullptr;
                 if (SUCCEEDED(mk->BindToObject(nullptr, nullptr, IID_PPV_ARGS(&flt))) && flt) {
                     IEnumPins* ep = nullptr;
@@ -412,8 +462,21 @@ static std::vector<CamMode> DsProbe(const std::wstring& link) {
                         while (!done && ep->Next(1, &pin, nullptr) == S_OK) {
                             PIN_DIRECTION dir = PINDIR_INPUT;
                             pin->QueryDirection(&dir);
+                            bool still = false;  // 0.18.1: the photo pin is not the capture pin
+                            if (dir == PINDIR_OUTPUT) {
+                                IKsPropertySet* ks = nullptr;
+                                if (SUCCEEDED(pin->QueryInterface(IID_PPV_ARGS(&ks))) && ks) {
+                                    GUID cat{};
+                                    DWORD got = 0;
+                                    if (SUCCEEDED(ks->Get(kPropSetPin, 0 /* AMPROPERTY_PIN_CATEGORY */, nullptr, 0, &cat,
+                                                          sizeof(cat), &got)) &&
+                                        got == sizeof(cat) && cat == kPinCatStill)
+                                        still = true;
+                                    ks->Release();
+                                }
+                            }
                             IAMStreamConfig* sc = nullptr;
-                            if (dir == PINDIR_OUTPUT && SUCCEEDED(pin->QueryInterface(IID_PPV_ARGS(&sc))) && sc) {
+                            if (dir == PINDIR_OUTPUT && !still && SUCCEEDED(pin->QueryInterface(IID_PPV_ARGS(&sc))) && sc) {
                                 int n = 0, sz = 0;
                                 if (SUCCEEDED(sc->GetNumberOfCapabilities(&n, &sz)) && sz == sizeof(VIDEO_STREAM_CONFIG_CAPS)) {
                                     done = true;  // the first output pin with formats = the capture pin
@@ -458,8 +521,6 @@ static std::vector<CamMode> DsProbe(const std::wstring& link) {
                     flt->Release();
                 }
             }
-            VariantClear(&v);
-            bag->Release();
         }
         mk->Release();
     }
@@ -501,6 +562,7 @@ struct WebcamInput : Input {
     std::wstring camName;        // 0.17: for the log («Веб-камера «HD Pro Webcam C920»: …»)
     bool convWarned = false;     // a frame format Convert cannot handle: said once per session
     int opens = 0;
+    bool absent = false;         // 0.18.1: the link is not among the cameras Windows lists now
     std::wstring Who() const { return L"«" + (camName.empty() ? link.substr(0, 60) : camName) + L"»"; }
     // the open device: another thread may shut it down so a ReadSample stuck on a busy camera returns at once
     std::mutex smx;
@@ -530,9 +592,11 @@ struct WebcamInput : Input {
         for (const auto& c : EnumWebcams())
             if (_wcsicmp(c.link.c_str(), link.c_str()) == 0) camName = c.name;
         const int lv = opens++ == 0 ? LV_INFO : LV_DEBUG;  // retries every 3 s: only in «Подробно»
-        if (camName.empty())
+        absent = camName.empty();
+        if (absent)
             LogAt(lv == LV_INFO ? LV_WARN : LV_DEBUG, L"Веб-камера",
-                  L"Камера " + Who() + L" сейчас не видна в системе — подключите её; WVC будет пробовать каждые 3 с");
+                  L"Камера " + Who() + L" не подключена (её нет среди камер Windows, и такой же камеры на другом "
+                  L"USB-порту не нашлось) — подключите её; WVC будет пробовать каждые 3 с");
         LogAt(lv, L"Веб-камера", L"Открываю камеру " + Who());
         for (int round = 0; !stop; ++round) {
             const int r = Session(round);  // 0 stopped / failed, 2 = open again with another format
@@ -592,8 +656,10 @@ struct WebcamInput : Input {
             const HRESULT hrOpen = MFCreateDeviceSource(a, &src);
             if (FAILED(hrOpen)) {
                 failStep = nullptr;  // logged here
+                // 0.18.1: a camera that is not in the system was already reported once (ПРЕДУПР «не подключена»);
+                // repeated failures of the same camera go to «Подробно» (the log keeps a 5-min summary of repeats)
                 if (round == 0)
-                    LogHr(LV_ERR, L"Веб-камера", L"Камера " + Who() + L" не открылась", hrOpen,
+                    LogHr(absent || opens > 1 ? LV_DEBUG : LV_ERR, L"Веб-камера", L"Камера " + Who() + L" не открылась", hrOpen,
                           static_cast<unsigned>(hrOpen) == 0x80070005u
                               ? L"Windows запрещает доступ: «Параметры → Конфиденциальность → Камера» — разрешите классическим приложениям"
                               : L"камеру держит другая программа или она отключена; WVC повторяет каждые 3 с");
@@ -619,9 +685,53 @@ struct WebcamInput : Input {
             std::vector<CamMode> modes;
             std::vector<DWORD> idx, sidx;
             // some cameras put their fast (60 к/с) formats on a second video stream: read them all
+            // 0.18.1: the still-photo pin (PINNAME_VIDEO_STILL, «MF поток 1 … 1 к/с» on many UVC cameras) is not a
+            // video mode: it fails with 0x80070057 as soon as it is read — never listed, never chosen by «Авто»
+            std::vector<bool> stillStream(8, false);
+            {
+                static const GUID kStreamCategory = {0x2939e7b8, 0xa62e, 0x4579, {0xb6, 0x74, 0xd4, 0x07, 0x3d, 0xfa, 0xbb, 0xba}};
+                static const GUID kPinStill = {0xfb6c428a, 0x0353, 0x11d1, {0x90, 0x5f, 0x00, 0x00, 0xc0, 0xcc, 0x16, 0xba}};
+                IMFPresentationDescriptor* pd = nullptr;
+                if (SUCCEEDED(src->CreatePresentationDescriptor(&pd)) && pd) {
+                    DWORD ns = 0;
+                    pd->GetStreamDescriptorCount(&ns);
+                    for (DWORD k = 0; k < ns && k < 8; ++k) {
+                        BOOL sel = FALSE;
+                        IMFStreamDescriptor* sd = nullptr;
+                        if (SUCCEEDED(pd->GetStreamDescriptorByIndex(k, &sel, &sd)) && sd) {
+                            GUID cat{};
+                            if (SUCCEEDED(sd->GetGUID(kStreamCategory, &cat)) && cat == kPinStill) stillStream[k] = true;
+                            sd->Release();
+                        }
+                    }
+                    pd->Release();
+                }
+            }
+            int stillSkipped = 0;
             for (DWORD sn = 0; sn < 8; ++sn) {
                 BOOL selDummy = FALSE;
                 if (FAILED(rd->GetStreamSelection(sn, &selDummy))) break;
+                // a stream after the first whose every type is ≤ 5 к/с = a photo pin even without the category
+                bool slowOnly = sn > 0;
+                for (DWORD i = 0; slowOnly; ++i) {
+                    IMFMediaType* t = nullptr;
+                    if (FAILED(rd->GetNativeMediaType(sn, i, &t))) break;
+                    UINT32 nn = 0, dd = 1, mn = 0, md = 1;
+                    MFGetAttributeRatio(t, MF_MT_FRAME_RATE, &nn, &dd);
+                    MFGetAttributeRatio(t, MF_MT_FRAME_RATE_RANGE_MAX, &mn, &md);
+                    const double f = (std::max)(dd ? static_cast<double>(nn) / dd : 0.0, md ? static_cast<double>(mn) / md : 0.0);
+                    if (f > 5.5) slowOnly = false;
+                    t->Release();
+                }
+                if (stillStream[sn] || slowOnly) {
+                    for (DWORD i = 0;; ++i) {
+                        IMFMediaType* t = nullptr;
+                        if (FAILED(rd->GetNativeMediaType(sn, i, &t))) break;
+                        t->Release();
+                        ++stillSkipped;
+                    }
+                    continue;
+                }
                 for (DWORD i = 0;; ++i) {
                     IMFMediaType* t = nullptr;
                     if (FAILED(rd->GetNativeMediaType(sn, i, &t))) break;
@@ -673,7 +783,7 @@ struct WebcamInput : Input {
                     }
                 }
                 if (!have) {
-                    ds = DsProbe(link);
+                    ds = DsProbe(link, camName);
                     std::lock_guard<std::mutex> lk(g_modesMx);
                     g_dsModes[link] = ds;
                 }
@@ -709,7 +819,11 @@ struct WebcamInput : Input {
                 // what the driver really offers: the answer to «где 60 к/с?»
                 if (!logged) {
                     LogMsg(L"Веб-камера: драйвер даёт " + std::to_wstring(mfCount) + L" режимов (Media Foundation), максимум " +
-                           FpsText(mfTop) + L" к/с:");
+                           FpsText(mfTop) + L" к/с" +
+                           (stillSkipped ? L" (ещё " + std::to_wstring(stillSkipped) +
+                                               L" режимов фото-потока скрыто — они не для видео)"
+                                         : std::wstring()) +
+                           L":");
                     for (size_t i = 0; i < mfCount; ++i)
                         LogMsg(L"  MF поток " + std::to_wstring(sidx[i]) + L" #" + std::to_wstring(idx[i]) + L": " + RawModeText(modes[i]));
                     if (dsAsked) {
@@ -878,6 +992,7 @@ struct WebcamInput : Input {
             LogHr(LV_ERR, L"Веб-камера", L"Камера " + Who() + L": Media Foundation, шаг " + failStep, hrStep,
                   L"повтор каждые 3 с; если не проходит — «Перезапустить камеру» или переподключите камеру");
         if (ok) {
+            opens = 0;  // 0.18.1: the next failure after a working session is reported again
             openedMode = wantMode;
             std::wstring outName = outSub == MFVideoFormat_NV12 ? L"NV12" : outSub == MFVideoFormat_YUY2 ? L"YUY2" : L"RGB32";
             {
@@ -1344,6 +1459,7 @@ std::atomic<bool> g_phoneSearching{false};
 std::mutex g_foundMx;
 std::vector<PhoneFound> g_found;
 std::atomic<int> g_h264Avail{-1};  // -1 unknown, 0 no decoder, 1 ok
+std::atomic<bool> g_h264CrashSkip{false};  // 0.18.1: JPEG for this run (the last one crashed in the decoder)
 
 std::string PhoneA(const std::wstring& w) { return ToUtf8(w); }
 std::wstring PhoneW(const std::string& a) { return FromUtf8(a); }
@@ -1695,6 +1811,8 @@ struct PhoneInput : Input {
     std::atomic<int> recvFpsX10{0}, decFpsX10{0}, kbps{0}, resRep{-1};
     std::atomic<bool> forceJpeg{false};
     ULONGLONG launchAt = 0;
+    int notRunningRuns = 0;    // 0.18.1: USB tries in a row where WVC Phone did not answer
+    std::wstring phoneHint = L"WVC Phone не запущен — открываю его на телефоне";
 
     void Start() override {
         stop = false;
@@ -1757,7 +1875,13 @@ struct PhoneInput : Input {
                 wantSrc = src;
             }
             if (src < 0) Clear();  // no picture now: show the card
-            if (changed) LogI(L"Телефон", L"Телефон: источник «" + st + L"»" + (src < 0 ? L" (нет картинки)" : L""));
+            if (changed) {
+                if (st == L"need_consent")
+                    LogW(L"Телефон", L"Телефон: выбран экран телефона — подтвердите на телефоне запрос на запись экрана "
+                                     L"(«Начать» / «Разрешить»); до этого картинки нет");
+                else
+                    LogI(L"Телефон", L"Телефон: источник «" + st + L"»" + (src < 0 ? L" (нет картинки)" : L""));
+            }
             if (changed && g_notify) PostMessageW(g_notify, WM_PHONE_STATE, 0, 0);
         } else if (t.rfind("RES ", 0) == 0) {
             const int r = std::atoi(t.c_str() + 4) >= 1080 ? 1 : 0;
@@ -1912,15 +2036,8 @@ struct PhoneInput : Input {
         }
         if (s != INVALID_SOCKET) {
             status = 2;
-            {
-                std::wstring nm;
-                {
-                    std::lock_guard<std::mutex> lk(pmx);
-                    nm = usb ? usbModel : name;
-                }
-                LogI(L"Телефон", L"Телефон подключён: " + (usb ? L"USB, " + serial : L"Wi-Fi, " + link) +
-                                     (nm.empty() ? L"" : L" («" + nm + L"»)"));
-            }
+            // 0.18.1: «подключён» is logged when WVC Phone actually answers (the first packet), not when the adb port
+            // accepts — over USB adb accepts the connection even when nothing listens on the phone
             if (g_hideGlare && wantSrc < 2) gateArm = true;
             const int codecMode = wantCodec;
             if (g_h264Avail < 0) {
@@ -1930,7 +2047,15 @@ struct PhoneInput : Input {
                     LogW(L"Телефон", L"Декодер H.264 Windows недоступен — телефон будет передавать JPEG (больше трафика). "
                                      L"В Windows N установите «Media Feature Pack»");
             }
-            const bool tryH264 = codecMode != 1 && g_h264Avail == 1 && !forceJpeg;
+            {  // 0.18.1: the last run crashed inside the Windows H.264 decoder — this run uses JPEG for the phone
+                static std::atomic<bool> checked{false};
+                if (!checked.exchange(true) && g_lastCrashText.find(L"msmpeg2vdec") != std::wstring::npos) {
+                    g_h264CrashSkip = true;
+                    LogW(L"Телефон", L"Прошлый запуск WVC упал в декодере H.264 Windows (msmpeg2vdec.dll) — в этот раз "
+                                     L"телефон передаёт JPEG. При следующем запуске WVC снова попробует H.264");
+                }
+            }
+            const bool tryH264 = codecMode != 1 && g_h264Avail == 1 && !forceJpeg && !g_h264CrashSkip;
             {  // first the codec, so the phone starts in the right mode
                 std::string hello;
                 if (tryH264) hello += "CODEC h264\n";
@@ -2009,7 +2134,9 @@ struct PhoneInput : Input {
                             Publish(px.data(), fw, fh);
                         }
                         ++decFrames;
-                    } else if (hd->errors > 0 && ++badRun > 90) {  // ~3 s of nothing but errors: use JPEG
+                    } else if (hd->broken || (hd->errors > 0 && ++badRun > 90)) {  // a fault / ~3 s of errors: JPEG
+                        if (!hd->broken)
+                            LogW(L"Телефон", L"Декодер H.264: ~3 с подряд только ошибки — телефон переключается на JPEG");
                         forceJpeg = true;
                         std::lock_guard<std::mutex> lk(pmx);
                         if (sock != INVALID_SOCKET) shutdown(sock, SD_BOTH);
@@ -2027,7 +2154,17 @@ struct PhoneInput : Input {
             while (!stop) {
                 uint8_t hdr[8];
                 if (!RecvAll(s, hdr, 8)) break;
-                gotAny = true;
+                if (!gotAny) {
+                    gotAny = true;
+                    notRunningRuns = 0;
+                    std::wstring nm;
+                    {
+                        std::lock_guard<std::mutex> lk(pmx);
+                        nm = usb ? usbModel : name;
+                    }
+                    LogI(L"Телефон", L"Телефон подключён: " + (usb ? L"USB, " + serial : L"Wi-Fi, " + link) +
+                                         (nm.empty() ? L"" : L" («" + nm + L"»)"));
+                }
                 const uint32_t len = static_cast<uint32_t>(hdr[4]) | (static_cast<uint32_t>(hdr[5]) << 8) |
                                      (static_cast<uint32_t>(hdr[6]) << 16) | (static_cast<uint32_t>(hdr[7]) << 24);
                 bytes += 8 + len;
@@ -2119,12 +2256,32 @@ struct PhoneInput : Input {
         }
         if (usb && !stop && s != INVALID_SOCKET) {
             if (!gotAny) {
-                e = L"Телефон «" + model + L"» подключён по USB, но WVC Phone на нём не запущен — открываю приложение. "
-                    L"Если не открылось, откройте WVC Phone вручную.";
-                if (launchAt == 0 || GetTickCount64() - launchAt > 15000) {
-                    launchAt = GetTickCount64();
+                // 0.18.1: the adb port accepted but WVC Phone did not answer. Find out why (once per 15 s) and open
+                // the app no more often than every 15 s; the message says what to do on the phone.
+                ++notRunningRuns;
+                const ULONGLONG nowL = GetTickCount64();
+                if (launchAt == 0 || nowL - launchAt > 15000) {
+                    launchAt = nowL;
+                    std::string diag;
+                    AdbRun(AdbSerialArg(serial) +
+                               L"shell \"pidof com.wvc.phone; echo WAKE; dumpsys power | grep -m1 mWakefulness=\"",
+                           &diag, 6000, &stop);
+                    const size_t wk = diag.find("WAKE");
+                    const std::string pidPart = wk == std::string::npos ? diag : diag.substr(0, wk);
+                    const bool running = pidPart.find_first_of("0123456789") != std::string::npos;
+                    const bool asleep = diag.find("Asleep") != std::string::npos || diag.find("Dozing") != std::string::npos;
+                    if (asleep)
+                        phoneHint = L"экран телефона выключен или заблокирован — разблокируйте телефон: WVC Phone "
+                                    L"начинает передачу, когда он открыт";
+                    else if (running)
+                        phoneHint = L"WVC Phone запущен, но не отвечает — откройте его на экране телефона (оно должно "
+                                    L"быть на переднем плане) и разрешите камеру, если телефон спросит";
+                    else
+                        phoneHint = L"WVC Phone не запущен — открываю его на телефоне; если не открылось за 15 с, "
+                                    L"откройте WVC Phone вручную";
                     AdbRun(AdbSerialArg(serial) + L"shell am start -n " + kPhoneActivity, nullptr, 8000, &stop);
                 }
+                e = L"Телефон «" + model + L"» подключён по USB: " + phoneHint + L".";
             } else if (e == L"связь прервалась") {
                 e = L"Связь с телефоном по USB прервалась (кабель отключён или WVC Phone закрыт).";
             } else {
@@ -2351,6 +2508,101 @@ void InputsSync() {
     }
 }
 
+// 0.18.1: a USB camera plugged into another port gets another symbolic link (the instance id in it changes:
+// 7&5f735a0&0 / 7&18b0e645&1 / 7&2b6a96ea&0 …). A saved link that is not in the system any more is moved to the
+// same camera (vid/pid + interface + name; with several identical cameras the first one no other source uses).
+static std::wstring LinkIdPart(const std::wstring& link, const wchar_t* tag) {  // "vid_1b3f", "pid_1167", "mi_00"
+    std::wstring l = link;
+    for (auto& ch : l) ch = static_cast<wchar_t>(towlower(ch));
+    const size_t p = l.find(tag);
+    if (p == std::wstring::npos) return L"";
+    size_t e = p;
+    while (e < l.size() && l[e] != L'&' && l[e] != L'#' && l[e] != L'\\') ++e;
+    return l.substr(p, e - p);
+}
+
+bool CamRelinkCheck() {
+    if (g_quitting) return false;
+    const std::vector<CamDevice> cams = EnumWebcams();
+    Project p = ProjSnapshot();
+    auto present = [&](const std::wstring& l) {
+        for (const auto& c : cams)
+            if (_wcsicmp(c.link.c_str(), l.c_str()) == 0) return true;
+        return false;
+    };
+    // links of sources that are fine now = taken
+    std::vector<std::wstring> taken;
+    std::vector<std::pair<std::wstring, std::wstring>> stale;  // old link, name
+    for (const auto& sc : p.scenes)
+        for (const auto& it : sc.items) {
+            if (it.type != IT_WEBCAM || it.camLink.empty()) continue;
+            if (present(it.camLink)) taken.push_back(it.camLink);
+            else {
+                bool dup = false;
+                for (const auto& x : stale) dup = dup || _wcsicmp(x.first.c_str(), it.camLink.c_str()) == 0;
+                if (!dup) stale.push_back({it.camLink, it.camName});
+            }
+        }
+    if (stale.empty()) return false;
+    std::map<std::wstring, std::wstring> moveTo;  // old -> new
+    for (const auto& st : stale) {
+        const std::wstring vid = LinkIdPart(st.first, L"vid_"), pid = LinkIdPart(st.first, L"pid_"),
+                           mi = LinkIdPart(st.first, L"mi_");
+        const CamDevice* pick = nullptr;
+        for (int pass = 0; pass < 2 && !pick; ++pass) {  // pass 0: a camera no source uses; pass 1: any
+            for (const auto& c : cams) {
+                bool idOk;
+                if (!vid.empty() && !pid.empty())
+                    idOk = LinkIdPart(c.link, L"vid_") == vid && LinkIdPart(c.link, L"pid_") == pid &&
+                           LinkIdPart(c.link, L"mi_") == mi;
+                else
+                    idOk = false;  // not a USB link: only the name can tell (below, when it is unique)
+                const bool nameOk = st.second.empty() || _wcsicmp(c.name.c_str(), st.second.c_str()) == 0;
+                if (!idOk || !nameOk) continue;
+                bool used = false;
+                for (const auto& t : taken) used = used || _wcsicmp(t.c_str(), c.link.c_str()) == 0;
+                if (pass == 0 && used) continue;
+                pick = &c;
+                break;
+            }
+        }
+        if (!pick && LinkIdPart(st.first, L"vid_").empty() && !st.second.empty()) {
+            int same = 0;
+            for (const auto& c : cams)
+                if (_wcsicmp(c.name.c_str(), st.second.c_str()) == 0) {
+                    ++same;
+                    pick = &c;
+                }
+            if (same != 1) pick = nullptr;
+        }
+        if (!pick) continue;
+        moveTo[st.first] = pick->link;
+        taken.push_back(pick->link);
+        // the camera's own settings (mode, exposure …) follow it, unless the new link already has some
+        {
+            const std::wstring newSec = CamCtlSec(pick->link);
+            if (!g_ini.HasSection(newSec)) CamCtlSet(pick->link, CamCtlGet(st.first));
+        }
+        LogI(L"Веб-камера", L"Камера «" + (st.second.empty() ? pick->name : st.second) +
+                               L"» переехала на другой USB-порт — источник переключён на неё (новый адрес " +
+                               pick->link.substr(0, 60) + L"…)");
+    }
+    if (moveTo.empty()) return false;
+    ProjEdit([&](Project& pr) {
+        for (auto& sc : pr.scenes)
+            for (auto& it : sc.items) {
+                if (it.type != IT_WEBCAM) continue;
+                for (const auto& kv : moveTo)
+                    if (_wcsicmp(kv.first.c_str(), it.camLink.c_str()) == 0) {
+                        it.camLink = kv.second;
+                        break;
+                    }
+            }
+    });
+    SaveProject();
+    return true;
+}
+
 void WebcamRestart(const std::wstring& link) {
     if (auto in = GetInput(L"cam|" + link)) {
         if (auto* wc = dynamic_cast<WebcamInput*>(in.get())) {
@@ -2448,7 +2700,7 @@ std::wstring InputMessage(const Item& it) {
         if (st == 1) return usb ? L"Подключаюсь к телефону по USB…" : L"Подключаюсь к телефону…";
         if (st == 2) {
             const PhoneInfo pi = PhoneInfoFor(key);
-            return pi.state == L"need_consent" ? L"Разрешите показ экрана на телефоне" : L"Телефон подключён, жду картинку…";
+            return pi.state == L"need_consent" ? L"Подтвердите на телефоне запрос на запись экрана" : L"Телефон подключён, жду картинку…";
         }
         return usb ? L"Телефон по USB не подключён" : L"Телефон не подключён";
     }
@@ -2460,7 +2712,7 @@ const wchar_t* PhoneStateName(const std::wstring& st) {
     if (st == L"back") return L"задняя камера";
     if (st == L"front") return L"передняя камера";
     if (st == L"screen") return L"экран телефона";
-    if (st == L"need_consent") return L"ждёт разрешения на показ экрана";
+    if (st == L"need_consent") return L"подтвердите на телефоне запрос на запись экрана";
     if (st == L"camera_error") return L"камера недоступна";
     if (st == L"no_camera_permission") return L"нет разрешения на камеру";
     if (st == L"need_activity") return L"откройте WVC Phone на телефоне";

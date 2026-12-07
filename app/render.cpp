@@ -1556,7 +1556,7 @@ static void RenderLoop(int W, int H, int fps) {
         const LONGLONG t0 = qn.QuadPart;
         const bool resetCap = g_resetCapture.exchange(false);
         if (resetCap || rnd->screenFails > 15) {
-            if (rnd->screenFails > 15)
+            if (rnd->screenFails > 15 && !BusyWithUac())
                 LogW(L"Экран", L"Захват экрана (GDI) не удался 15 раз подряд — пересоздаю (сон, смена разрешения, "
                                L"защищённый рабочий стол UAC?)");
             rnd.reset(new Renderer());

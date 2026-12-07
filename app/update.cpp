@@ -57,15 +57,19 @@ bool HttpGet(const wchar_t* host, const wchar_t* path, std::string* body, std::w
 }
 
 // "version: 0.12" -> 12 (minor), major in *maj
-bool ParseVersion(const std::string& text, int* maj, int* min, std::string* str) {
+bool ParseVersion(const std::string& text, int* maj, int* min, int* patch, std::string* str) {
     size_t p = 0;
     while ((p = text.find("version:", p)) != std::string::npos) {
         size_t q = p + 8;
         while (q < text.size() && text[q] == ' ') ++q;
-        int a = 0, b = 0, n = 0;
+        int a = 0, b = 0, c = 0, n = 0;
         if (sscanf(text.c_str() + q, "%d.%d%n", &a, &b, &n) == 2) {
+            // 0.18.1: an optional third number (a fix release)
+            int n2 = 0;
+            if (q + n < text.size() && text[q + n] == '.' && sscanf(text.c_str() + q + n, ".%d%n", &c, &n2) == 1) n += n2;
             *maj = a;
             *min = b;
+            *patch = c;
             *str = text.substr(q, static_cast<size_t>(n));
             return true;
         }
@@ -101,13 +105,13 @@ void CheckUpdates(bool manual) {
         std::string body;
         if (HttpGet(L"api.github.com", L"/repos/Finn013/WVC/releases/tags/latest", &body, &r->err)) {
             const std::string text = JsonStr(body, "body") + "\n" + JsonStr(body, "name");
-            int ma = 0, mi = 0;
+            int ma = 0, mi = 0, pa = 0;
             std::string vs;
             r->page = FromUtf8(JsonStr(body, "html_url"));
-            if (ParseVersion(text, &ma, &mi, &vs)) {
+            if (ParseVersion(text, &ma, &mi, &pa, &vs)) {
                 r->ok = true;
                 r->version = FromUtf8(vs);
-                r->newer = ma > 0 || mi > WVC_VERSION_NUM;
+                r->newer = ma > 0 || mi > WVC_VERSION_NUM || (mi == WVC_VERSION_NUM && pa > WVC_VERSION_PATCH);
             } else {
                 r->err = L"В описании сборки нет номера версии";
             }

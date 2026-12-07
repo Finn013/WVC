@@ -32,6 +32,8 @@ struct Dup {
     ULONGLONG failedAt = 0;
     bool unsupported = false;
     std::wstring why;
+    std::wstring adapterName;            // 0.18.1: for the log / status
+    int frames = 0;                      // desktop pictures taken since Open
 
     void ReleaseDup() {
         SafeRelease(dup);
@@ -93,6 +95,7 @@ struct ScreenCapture::Impl {
                 {
                     DXGI_ADAPTER_DESC1 ad1{};
                     ad->GetDesc1(&ad1);
+                    d.adapterName = ad1.Description;
                     LogD(L"Экран", L"Монитор " + std::wstring(od.DeviceName) + L" " + std::to_wstring(d.rc.right - d.rc.left) + L"×" +
                                        std::to_wstring(d.rc.bottom - d.rc.top) + L" на «" + ad1.Description + L"»" +
                                        (d.unsupported ? L" — повёрнут, захват через GDI" : L""));
@@ -158,7 +161,9 @@ struct ScreenCapture::Impl {
         }
         d.buf.assign(static_cast<size_t>(d.w) * d.h * 4, 0);
         d.why.clear();
-        LogI(L"Экран", L"Быстрый захват (DXGI) монитора " + RectText(d.rc) + L" запущен");
+        d.frames = 0;
+        LogI(L"Экран", L"Быстрый захват (DXGI) монитора " + RectText(d.rc) + L" запущен на его видеокарте «" +
+                           d.adapterName + L"»");
         return true;
     }
 
@@ -205,6 +210,7 @@ struct ScreenCapture::Impl {
                     d.ctx->CopyResource(d.gpu, tex);
                     d.have = true;
                     ++d.version;
+                    ++d.frames;
                 }
                 tex->Release();
             }
@@ -276,14 +282,42 @@ const uint8_t* ScreenCapture::View(const RECT& r, int* stride) {
     return nullptr;
 }
 
-std::wstring ScreenCapture::Status() const {
+static bool SameRect(const RECT& a, const RECT& b) {
+    return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
+}
+
+std::wstring ScreenCapture::Status(const std::vector<RECT>* skip) const {
     std::wstring t;
     for (const auto& m : d->mons) {
+        bool skipIt = false;
+        if (skip)
+            for (const RECT& r : *skip) skipIt = skipIt || SameRect(r, m.rc);
+        if (skipIt) continue;
         if (!t.empty()) t += L"; ";
         wchar_t b[64];
         swprintf(b, 64, L"монитор %ldx%ld: ", m.rc.right - m.rc.left, m.rc.bottom - m.rc.top);
         t += b;
-        t += m.dup ? L"DXGI" : (L"GDI" + (m.why.empty() ? std::wstring() : L" (" + m.why + L")"));
+        if (m.dup)
+            t += L"DXGI на «" + m.adapterName + L"»" + (skip ? L" → копия на основную видеокарту" : L"");
+        else if (m.why.empty())
+            t += L"не используется";
+        else
+            t += L"GDI (" + m.why + L")";
     }
+    if (skip) return t;
     return t.empty() ? L"DXGI не используется" : t;
+}
+
+bool ScreenCapture::Settled(const RECT& r) const {
+    for (const auto& m : d->mons)
+        if (r.left >= m.rc.left && r.top >= m.rc.top && r.right <= m.rc.right && r.bottom <= m.rc.bottom)
+            return m.dup ? m.frames > 0 : !m.why.empty();
+    return true;  // across two monitors / outside: GDI, nothing to wait for
+}
+
+std::wstring ScreenCapture::WhyFor(const RECT& r) const {
+    for (const auto& m : d->mons)
+        if (r.left >= m.rc.left && r.top >= m.rc.top && r.right <= m.rc.right && r.bottom <= m.rc.bottom)
+            return m.why.empty() ? (m.dup ? std::wstring(L"ещё нет кадра") : std::wstring(L"не запущен")) : m.why;
+    return L"область на двух мониторах";
 }

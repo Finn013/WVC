@@ -295,11 +295,14 @@ void CrashInstall() {
 #endif
 }
 
+std::wstring g_lastCrashText;
+
 std::wstring CrashStartupCheck() {
     std::wstring notice;
     const std::wstring crash = ReadSmallUtf8(g_crashFile);
     const bool wasRunning = GetFileAttributesW(g_runFile) != INVALID_FILE_ATTRIBUTES;
     if (!crash.empty()) {
+        g_lastCrashText = crash;
         std::wstring first = crash, dumpPath;
         const size_t nl = crash.find(L'\n');
         if (nl != std::wstring::npos) {
@@ -356,13 +359,18 @@ void HangPong() { g_pong = GetTickCount64(); }
 
 // a known long wait on the UI thread (UAC prompt, building the report): not a hang
 static std::atomic<int> g_expectBusy{0};
+static std::atomic<ULONGLONG> g_expectEnd{0};
 void HangExpect(bool on) {
     if (on) ++g_expectBusy;
     else {
         --g_expectBusy;
         g_pong = GetTickCount64();
+        g_expectEnd = GetTickCount64();
     }
 }
+
+// 0.18.1: a UAC prompt / camera reinstall is going on or ended < 5 s ago (the secure desktop breaks GDI capture)
+bool BusyWithUac() { return g_expectBusy > 0 || GetTickCount64() - g_expectEnd < 5000; }
 
 void HangWatchStart(HWND main) {
     g_watchWnd = main;

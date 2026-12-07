@@ -1,4 +1,4 @@
-// WVC 0.18 — лёгкая виртуальная камера в стиле OBS: сцены, любое число источников, размещение мышью.
+// WVC 0.18.1 — лёгкая виртуальная камера в стиле OBS: сцены, любое число источников, размещение мышью.
 // Общие объявления для всех файлов приложения.
 #pragma once
 
@@ -40,8 +40,9 @@
 #include <thread>
 #include <vector>
 
-#define WVC_VERSION L"0.18"
+#define WVC_VERSION L"0.18.1"
 #define WVC_VERSION_NUM 18  // minor number, for the update check
+#define WVC_VERSION_PATCH 1  // 0.18.1: fix number (0.18 and older clients read «0.18.1» as 0.18)
 // 0.18: the camera DLL did not change in 0.18 — WVC expects WVCCam.dll 0.17 (no camera reinstall needed)
 #define WVC_DLL_VERSION L"0.17"
 
@@ -95,11 +96,13 @@ void OpenLogWindow();
 // crash.cpp (0.17): crash record + minidump, «last run ended badly» notice, UI hang watchdog
 void CrashInstall();
 std::wstring CrashStartupCheck();  // after the start line; non-empty = tell the user the last run crashed
+extern std::wstring g_lastCrashText;  // 0.18.1: the last run's crash record (empty = none), set by CrashStartupCheck
 void CrashSessionEnd();            // every exit WVC itself knows about
 std::vector<std::wstring> CrashDumpFiles();  // newest first
 void HangWatchStart(HWND main);
 void HangPong();
 void HangExpect(bool on);  // around a known long wait on the UI thread (UAC prompt, report)
+bool BusyWithUac();        // 0.18.1: inside HangExpect or < 5 s after it (GDI capture fails then: not worth a warning)
 static const UINT WM_WVC_PING = WM_APP + 42;
 static const UINT WM_WVC_CRASHNOTE = WM_APP + 43;
 // report.cpp (0.17): «Собрать отчёт» — zip on the Desktop
@@ -392,6 +395,7 @@ struct CamFpsInfo {
     std::wstring best;     // label of the fastest (largest) mode
 };
 CamFpsInfo CamFpsFor(const std::wstring& link);
+bool CamRelinkCheck();  // 0.18.1 (UI thread): sources whose camera moved to another USB port follow it
 void WebcamRestart(const std::wstring& link);  // «Перезапустить камеру»: reopen the device (after Zoom & co.)
 struct InputStats {
     bool exists = false;
@@ -448,6 +452,8 @@ public:
                 bool wantPicture);
     void Reset();
     int errors = 0;
+    bool broken = false;     // 0.18.1: the decoder faulted (access violation caught) — use JPEG
+    int streamChanges = 0;   // MF_E_TRANSFORM_STREAM_CHANGE count (resolution / orientation changes)
 
 private:
     struct Impl;
@@ -479,7 +485,10 @@ public:
     void NewFrame();  // call once per rendered frame
     // pixels of r (screen coordinates) when r lies on one duplicated monitor; null = use GDI
     const uint8_t* View(const RECT& r, int* stride);
-    std::wstring Status() const;  // for the log
+    // for the log; skip = monitors another path handles (not listed). Empty when nothing is left to list.
+    std::wstring Status(const std::vector<RECT>* skip = nullptr) const;
+    bool Settled(const RECT& r) const;    // 0.18.1: DXGI for r was tried (opened, or failed with a reason)
+    std::wstring WhyFor(const RECT& r) const;  // why r is not on DXGI now
 private:
     struct Impl;
     Impl* d;
