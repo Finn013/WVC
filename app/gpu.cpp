@@ -12,7 +12,7 @@
 // uploaded (as the CPU path does it). Used only by the render thread.
 #include "common.h"
 
-#include <d3d10.h>  // ID3D10Multithread
+#include <d3d10_1.h>  // ID3D10Multithread (d3d10_1.h pulls in d3d10.h itself; d3d10.h first is an error)
 #include <d3d11.h>
 #include <dxgi1_2.h>
 
