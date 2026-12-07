@@ -223,14 +223,32 @@ bool IniDoc::Save(const std::wstring& path) const {
     }
     const std::wstring tmp = path + L".tmp";
     HANDLE f = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return false;
+    if (f == INVALID_HANDLE_VALUE) {
+        const DWORD e = GetLastError();
+        LogWinErr(LV_ERR, L"Настройки", L"Настройки не сохранены: не создаётся " + tmp, e,
+                  L"проверьте права на папку и свободное место; антивирус может блокировать запись");
+        SetLastError(e);
+        return false;
+    }
     DWORD w = 0;
     const unsigned char bom[2] = {0xFF, 0xFE};
     BOOL ok = WriteFile(f, bom, 2, &w, nullptr);
     if (ok && !t.empty()) ok = WriteFile(f, t.data(), static_cast<DWORD>(t.size() * sizeof(wchar_t)), &w, nullptr);
+    const DWORD we = ok ? 0 : GetLastError();
     CloseHandle(f);
-    if (!ok) return false;
-    return MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING) != FALSE;
+    if (!ok) {
+        LogWinErr(LV_ERR, L"Настройки", L"Настройки не сохранены: ошибка записи " + tmp, we, L"освободите место на диске");
+        SetLastError(we);
+        return false;
+    }
+    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        const DWORD e = GetLastError();
+        LogWinErr(LV_ERR, L"Настройки", L"Настройки не сохранены: не заменяется " + path, e,
+                  L"файл занят другой программой (облачная синхронизация, антивирус?)");
+        SetLastError(e);
+        return false;
+    }
+    return true;
 }
 
 std::wstring EscapeMultiline(const std::wstring& s) {
@@ -579,17 +597,26 @@ bool LoadImageScaled(const std::wstring& path, int maxW, int maxH, REFWICPixelFo
     IWICBitmapFrameDecode* fr = nullptr;
     IWICFormatConverter* cv = nullptr;
     IWICBitmapScaler* sc = nullptr;
+    HRESULT hr = S_OK;
+    const wchar_t* step = L"";
+    // 0.17: the failing step and its HRESULT go to the log
+#define WIC_STEP(name, call) \
+    step = name;             \
+    if (FAILED(hr = (call))) break;
     do {
         if (path.empty()) break;
-        if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f)))) break;
-        if (FAILED(f->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad, &dec)))
-            break;
-        if (FAILED(dec->GetFrame(0, &fr))) break;
-        if (FAILED(f->CreateFormatConverter(&cv))) break;
-        if (FAILED(cv->Initialize(fr, fmt, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) break;
+        WIC_STEP(L"WIC недоступен", CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f)))
+        WIC_STEP(L"файл не открылся или формат не поддерживается",
+                 f->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad, &dec))
+        WIC_STEP(L"нет кадра в файле", dec->GetFrame(0, &fr))
+        WIC_STEP(L"преобразование цвета", f->CreateFormatConverter(&cv))
+        WIC_STEP(L"преобразование цвета", cv->Initialize(fr, fmt, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))
         UINT iw = 0, ih = 0;
         cv->GetSize(&iw, &ih);
+        step = L"картинка нулевого размера";
+        hr = E_FAIL;
         if (!iw || !ih) break;
+        hr = S_OK;
         // maxW <= 0: the picture's own size (at most 4096 on the long side); else fit into maxW x maxH (up or down)
         const double scale = maxW <= 0 || maxH <= 0
                                  ? (std::min)(1.0, 4096.0 / (std::max)(iw, ih))
@@ -598,16 +625,21 @@ bool LoadImageScaled(const std::wstring& path, int maxW, int maxH, REFWICPixelFo
         const UINT dh = (std::max)(1u, static_cast<UINT>(std::lround(ih * scale)));
         out.assign(static_cast<size_t>(dw) * dh * 4, 0);
         if (dw == iw && dh == ih) {
-            if (FAILED(cv->CopyPixels(nullptr, dw * 4, static_cast<UINT>(out.size()), out.data()))) break;
+            WIC_STEP(L"чтение пикселей", cv->CopyPixels(nullptr, dw * 4, static_cast<UINT>(out.size()), out.data()))
         } else {
-            if (FAILED(f->CreateBitmapScaler(&sc))) break;
-            if (FAILED(sc->Initialize(cv, dw, dh, WICBitmapInterpolationModeFant))) break;
-            if (FAILED(sc->CopyPixels(nullptr, dw * 4, static_cast<UINT>(out.size()), out.data()))) break;
+            WIC_STEP(L"масштабирование", f->CreateBitmapScaler(&sc))
+            WIC_STEP(L"масштабирование", sc->Initialize(cv, dw, dh, WICBitmapInterpolationModeFant))
+            WIC_STEP(L"чтение пикселей", sc->CopyPixels(nullptr, dw * 4, static_cast<UINT>(out.size()), out.data()))
         }
         *ow = static_cast<int>(dw);
         *oh = static_cast<int>(dh);
         ok = true;
     } while (false);
+#undef WIC_STEP
+    if (!ok && !path.empty())
+        LogHr(LV_WARN, L"Медиа", L"Картинка не загружена: «" + path + L"» (" + step + L")", hr,
+              GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES ? L"файла нет — выберите картинку заново"
+                                                                          : L"сохраните её как PNG или JPG");
     SafeRelease(sc);
     SafeRelease(cv);
     SafeRelease(fr);
@@ -640,11 +672,18 @@ bool ImageSize(const std::wstring& path, int* w, int* h) {
 std::vector<CamDevice> EnumWebcams() {
     std::vector<CamDevice> v;
     IMFAttributes* a = nullptr;
-    if (FAILED(MFCreateAttributes(&a, 1))) return v;
+    if (const HRESULT hr0 = MFCreateAttributes(&a, 1); FAILED(hr0)) {
+        LogHr(LV_ERR, L"Веб-камера", L"Список камер не получен (MFCreateAttributes)", hr0);
+        return v;
+    }
     a->SetGUID(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID);
     IMFActivate** devs = nullptr;
     UINT32 n = 0;
-    if (SUCCEEDED(MFEnumDeviceSources(a, &devs, &n))) {
+    const HRESULT hrEnum = MFEnumDeviceSources(a, &devs, &n);
+    if (FAILED(hrEnum))
+        LogHr(LV_ERR, L"Веб-камера", L"Список камер не получен (MFEnumDeviceSources)", hrEnum,
+              L"проверьте «Параметры → Конфиденциальность → Камера»: доступ к камере для приложений");
+    if (SUCCEEDED(hrEnum)) {
         for (UINT32 i = 0; i < n; ++i) {
             WCHAR* name = nullptr;
             WCHAR* link = nullptr;
@@ -659,5 +698,28 @@ std::vector<CamDevice> EnumWebcams() {
         CoTaskMemFree(devs);
     }
     a->Release();
+    // 0.17: cameras plugged in / out since the last look
+    {
+        static std::mutex mx;
+        static std::vector<std::wstring> last;
+        static bool first = true;
+        std::vector<std::wstring> now;
+        for (const auto& c : v) now.push_back(c.name);
+        std::lock_guard<std::mutex> lk(mx);
+        if (SUCCEEDED(hrEnum) && (first || now != last)) {
+            std::wstring added, removed, all;
+            for (const auto& x : now) {
+                all += (all.empty() ? L"" : L", ") + x;
+                if (!first && std::find(last.begin(), last.end(), x) == last.end()) added += (added.empty() ? L"" : L", ") + x;
+            }
+            for (const auto& x : last)
+                if (std::find(now.begin(), now.end(), x) == now.end()) removed += (removed.empty() ? L"" : L", ") + x;
+            if (first) LogI(L"Веб-камера", L"Камеры в системе: " + (all.empty() ? std::wstring(L"нет") : all));
+            if (!added.empty()) LogI(L"Веб-камера", L"Подключена камера: " + added);
+            if (!removed.empty()) LogW(L"Веб-камера", L"Отключена камера: " + removed);
+            last = now;
+            first = false;
+        }
+    }
     return v;
 }

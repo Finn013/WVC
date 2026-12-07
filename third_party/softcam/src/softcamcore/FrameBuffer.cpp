@@ -1,4 +1,5 @@
 #include "FrameBuffer.h"
+#include "WvcLog.h"
 
 #include <windows.h>
 #include <mutex> // lock_guard
@@ -42,7 +43,7 @@ struct FrameBuffer::Header
 static_assert(sizeof(FrameBuffer::Header) == 48, "shared memory header layout");
 
 const uint32_t kExtMagic = 0x31435657;   // "WVC1"
-const uint32_t kReaderVersion = 1500;    // 0.15.0
+const uint32_t kReaderVersion = 1700;    // 0.17.0 (0.15: 1500)
 
 
 bool FrameBuffer::Header::hasExt() const
@@ -67,10 +68,12 @@ FrameBuffer FrameBuffer::create(
 
     if (!checkDimensions(width, height))
     {
+        wvcLog(WL_ERR, L"Камера не создана: размер %dx%d не подходит (нужно кратно 4, до 16384)", width, height);
         return fb;
     }
     if (framerate < 0.0f)
     {
+        wvcLog(WL_ERR, L"Камера не создана: частота %.1f меньше нуля", framerate);
         return fb;
     }
 
@@ -102,9 +105,16 @@ FrameBuffer FrameBuffer::create(
         }
         if (!ok)
         {
+            wvcLog(WL_ERR, L"Камера не создана: блок памяти камеры держит другой работающий WVC (или он мал: %lu байт) — "
+                           L"закройте второй WVC", (unsigned long)fb.m_shmem.size());
             fb.m_shmem = {};
             return fb;
         }
+    }
+    else if (!fb.m_shmem)
+    {
+        wvcLog(WL_ERR, L"Камера не создана: не удалось создать блок памяти %lu байт (ошибка Windows %lu)",
+               (unsigned long)shmem_size, (unsigned long)g_lastShmemError);
     }
     if (fb.m_shmem)
     {
@@ -136,6 +146,8 @@ FrameBuffer FrameBuffer::create(
         frame->m_reader_version = old_reader;
         frame->m_reserved = 0;
         std::memset(frame->imageData(), 0, (std::size_t)3 * width * height);
+        wvcLog(WL_INFO, L"Камера создана (отправитель): %dx%d, %.0f к/с, поколение %u%ls", width, height, framerate,
+               (unsigned)new_gen, existed ? L", блок памяти перехвачен у прежнего WVC (его ещё держит приложение)" : L"");
 
         auto mutex = fb.m_mutex;
         fb.m_sender_watchdog = Watchdog::createHeartbeat(

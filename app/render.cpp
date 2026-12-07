@@ -118,6 +118,9 @@ bool Surface::Ensure(HDC ref, int cw, int ch) {
     bi.bmiHeader.biCompression = BI_RGB;
     bmp = CreateDIBSection(ref, &bi, DIB_RGB_COLORS, reinterpret_cast<void**>(&bits), nullptr, 0);
     if (!bmp || !bits) {
+        LogWinErr(LV_ERR, L"Вывод", L"Нет памяти под картинку " + std::to_wstring(cw) + L"×" + std::to_wstring(ch) +
+                                        L" (CreateDIBSection)", GetLastError(),
+                  L"закройте лишние программы или уменьшите разрешение камеры");
         bmp = nullptr;
         bits = nullptr;
         return false;
@@ -694,6 +697,8 @@ private:
                 const int ww = wr.right - wr.left, wh = wr.bottom - wr.top;
                 if (ww < 16 || wh < 16 || !s.Ensure(screenDC, ww, wh)) return false;
                 if (!PrintWindow(it.hwnd, s.dc, 2 /* PW_RENDERFULLCONTENT */)) {
+                    LogWinErr(LV_WARN, L"Окна", L"Окно «" + it.winTitle.substr(0, 60) + L"» не захватывается напрямую (PrintWindow)",
+                              GetLastError(), L"переключите источник на «с экрана» в свойствах");
                     v->card = L"Окно не удаётся захватить";
                     return true;
                 }
@@ -1246,13 +1251,20 @@ bool LoadCameraDll() {
     if (g_camDll) return true;
     std::wstring dll = ExeDir() + L"\\WVCCam.dll";
     g_camDll = LoadLibraryW(dll.c_str());
-    if (!g_camDll) return false;
+    if (!g_camDll) {
+        LogWinErr(LV_ERR, L"Камера", L"WVCCam.dll не загрузилась (" + dll + L")", GetLastError(),
+                  GetFileAttributesW(dll.c_str()) == INVALID_FILE_ATTRIBUTES ? L"файла нет — распакуйте WVC.zip целиком"
+                                                                             : L"файл повреждён или заблокирован антивирусом");
+        return false;
+    }
     pCreate = reinterpret_cast<PFN_scCreateCamera>(GetProcAddress(g_camDll, "scCreateCamera"));
     pDelete = reinterpret_cast<PFN_scDeleteCamera>(GetProcAddress(g_camDll, "scDeleteCamera"));
     pSend = reinterpret_cast<PFN_scSendFrame>(GetProcAddress(g_camDll, "scSendFrame"));
     pSendNow = reinterpret_cast<PFN_scSendFrame>(GetProcAddress(g_camDll, "scSendFrameNow"));
     pReaderInfo = reinterpret_cast<PFN_scGetReaderInfo>(GetProcAddress(g_camDll, "scGetReaderInfo"));
+    if (!pReaderInfo) LogW(L"Камера", L"WVCCam.dll рядом с WVC.exe старее 0.15 (нет scGetReaderInfo) — распакуйте WVC.zip заново");
     if (!pCreate || !pDelete || !pSend) {
+        LogE(L"Камера", L"WVCCam.dll рядом с WVC.exe — чужая или повреждённая (нет функций scCreateCamera/scSendFrame)");
         FreeLibrary(g_camDll);
         g_camDll = nullptr;
         return false;
@@ -1315,7 +1327,7 @@ static void PauseFrame(const Project& p, Surface& out) {
                             img.data() + static_cast<size_t>(y) * iw * 4, static_cast<size_t>(iw) * 4);
             drawn = true;
         } else {
-            LogErr(L"Не удалось открыть картинку паузы: " + p.pauseImage);
+            LogE(L"Камера", L"Не удалось открыть картинку паузы: " + p.pauseImage + L" — выберите её заново в «Настройки → Общие»");
         }
     }
     if (p.pauseMode == 2 || (p.pauseMode == 3 && !drawn)) {
@@ -1403,7 +1415,8 @@ static void RenderLoop(int W, int H, int fps) {
     double composeSum = 0, composeMax = 0, waitSum = 0;
     int composeN = 0, pacedFrames = 0;
     std::shared_ptr<Input> pace;
-    LogMsg(L"Камера: " + std::to_wstring(W) + L"×" + std::to_wstring(H) + L", " + std::to_wstring(fps) + L" к/с");
+    LogI(L"Камера", L"Формат камеры: " + std::to_wstring(W) + L"×" + std::to_wstring(H) + L", " + std::to_wstring(fps) + L" к/с");
+    int statsN = 0;
     ULONGLONG camTryAt = GetTickCount64();
     int camTries = 0;
     while (!g_renderQuit) {
@@ -1417,11 +1430,12 @@ static void RenderLoop(int W, int H, int fps) {
                 g_camH = H;
                 g_camFps = fps;
                 g_camOk = true;
-                LogMsg(L"Виртуальная камера создана с повторной попытки (" + std::to_wstring(camTries + 1) + L"): " +
-                       std::to_wstring(W) + L"×" + std::to_wstring(H) + L", " + std::to_wstring(fps) + L" к/с");
+                LogI(L"Камера", L"Виртуальная камера создана с повторной попытки (" + std::to_wstring(camTries + 1) + L"): " +
+                                    std::to_wstring(W) + L"×" + std::to_wstring(H) + L", " + std::to_wstring(fps) + L" к/с");
             } else if (camTries % 100 == 0) {
-                LogErr(L"Виртуальная камера всё ещё не создана (" + std::to_wstring(W) + L"×" + std::to_wstring(H) + L", " +
-                       std::to_wstring(fps) + L" к/с), попыток: " + std::to_wstring(camTries + 1));
+                LogE(L"Камера", L"Виртуальная камера всё ещё не создана (" + std::to_wstring(W) + L"×" + std::to_wstring(H) + L", " +
+                                    std::to_wstring(fps) + L" к/с), попыток: " + std::to_wstring(camTries + 1) +
+                                    L" — причина в строках [Zoom-DLL] от WVC.exe; закройте второй WVC или перезапустите компьютер");
             }
         }
         const int v = g_projVer;
@@ -1448,7 +1462,9 @@ static void RenderLoop(int W, int H, int fps) {
         QueryPerformanceCounter(&qn);
         const LONGLONG t0 = qn.QuadPart;
         if (g_resetCapture.exchange(false) || rnd->screenFails > 15) {
-            if (rnd->screenFails > 15) LogErr(L"Захват экрана не удался 15 раз подряд — пересоздаю");
+            if (rnd->screenFails > 15)
+                LogW(L"Экран", L"Захват экрана (GDI) не удался 15 раз подряд — пересоздаю (сон, смена разрешения, "
+                               L"защищённый рабочий стол UAC?)");
             rnd.reset(new Renderer());
             pauseKey.clear();
         }
@@ -1595,14 +1611,16 @@ static void RenderLoop(int W, int H, int fps) {
             if (live && now - logAt >= 10000) {
                 logAt = now;
                 swprintf(b, 200, L" · ожидание камеры %.1f мс/кадр", frames ? waitSum / frames : 0.0);
-                LogMsg(line + (pacedFrames ? std::wstring(b) : std::wstring()) + L" · экран: " + rnd->cap.Status());
+                // 0.17: once a minute as «Инфо», every 10 s only in «Подробно»
+                const int lv = (statsN++ % 6 == 0) ? LV_INFO : LV_DEBUG;
+                LogAt(lv, L"Вывод", line + (pacedFrames ? std::wstring(b) : std::wstring()) + L" · экран: " + rnd->cap.Status());
                 if (cur)
                     for (const auto& it : cur->items) {
                         if (!it.visible || it.type != IT_WEBCAM) continue;
                         const InputStats st = InputStatsFor(InputKeyOf(it));
-                        if (st.exists && !st.info.empty()) LogMsg(L"  «" + it.name + L"»: " + st.info + L", получено " +
-                                                                  std::to_wstring(st.fpsX10 / 10) + L"." +
-                                                                  std::to_wstring(st.fpsX10 % 10) + L" к/с");
+                        if (st.exists && !st.info.empty())
+                            LogAt(lv, L"Вывод", L"  «" + it.name + L"»: " + st.info + L", получено " +
+                                                    std::to_wstring(st.fpsX10 / 10) + L"." + std::to_wstring(st.fpsX10 % 10) + L" к/с");
                     }
             }
             frames = 0;
@@ -1643,16 +1661,23 @@ void RenderStart() {
     g_outFps = p.out.fps;
     // the camera DLL shows its placeholder at this size while WVC is closed
     HKEY k;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\WVC", 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) == ERROR_SUCCESS) {
+    if (const LONG rc = RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\WVC", 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr);
+        rc != ERROR_SUCCESS) {
+        LogWinErr(LV_WARN, L"Камера", L"Формат для заставки не записан в HKCU\\Software\\WVC", static_cast<DWORD>(rc),
+                  L"Zoom без WVC покажет заставку в прежнем размере");
+    } else {
         const DWORD vals[3] = {static_cast<DWORD>(W), static_cast<DWORD>(H), static_cast<DWORD>(p.out.fps)};
         const wchar_t* names[3] = {L"CamWidth", L"CamHeight", L"CamFps"};
         for (int i = 0; i < 3; ++i) RegSetValueExW(k, names[i], 0, REG_DWORD, reinterpret_cast<const BYTE*>(&vals[i]), sizeof(DWORD));
         RegCloseKey(k);
     }
     if (!g_camOk && pCreate)
-        LogErr(L"Не удалось создать виртуальную камеру (scCreateCamera) " + std::to_wstring(W) + L"×" + std::to_wstring(H) + L", " +
-               std::to_wstring(p.out.fps) + L" к/с" + ((W % 4 || H % 4) ? L" — размер не кратен 4" : L"") +
-               L"; повторяю каждые 0,3 с");
+        LogE(L"Камера", L"Не удалось создать виртуальную камеру (scCreateCamera) " + std::to_wstring(W) + L"×" + std::to_wstring(H) +
+                            L", " + std::to_wstring(p.out.fps) + L" к/с" + ((W % 4 || H % 4) ? L" — размер не кратен 4" : L"") +
+                            L"; повторяю каждые 0,3 с (подробности — строки [Zoom-DLL] от WVC.exe)");
+    else if (g_camOk)
+        LogI(L"Камера", L"Виртуальная камера создана: " + std::to_wstring(W) + L"×" + std::to_wstring(H) + L", " +
+                            std::to_wstring(p.out.fps) + L" к/с");
     g_renderQuit = false;
     timeBeginPeriod(1);  // 1 ms sleeps and timers while the camera runs
     g_renderTh = std::thread(RenderLoop, W, H, p.out.fps);

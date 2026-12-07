@@ -107,8 +107,13 @@ bool H264Decoder::Init() {
         }
         CoTaskMemFree(acts);
     }
-    if (!d->t) CoCreateInstance(kMsH264Clsid, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&d->t));
-    if (!d->t) return false;
+    HRESULT hrCreate = S_OK;
+    if (!d->t) hrCreate = CoCreateInstance(kMsH264Clsid, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&d->t));
+    if (!d->t) {
+        LogHr(LV_WARN, L"Телефон", L"Декодер H.264 не найден (найдено MFT: " + std::to_wstring(n) + L")", hrCreate,
+              L"в Windows N установите «Media Feature Pack»; телефон будет передавать JPEG");
+        return false;
+    }
     IMFAttributes* a = nullptr;
     if (SUCCEEDED(d->t->GetAttributes(&a)) && a) {
         a->SetUINT32(kLowLatency, TRUE);
@@ -120,7 +125,9 @@ bool H264Decoder::Init() {
         mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
         mt->SetGUID(MF_MT_SUBTYPE, kSubH264);
         mt->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-        ok = SUCCEEDED(d->t->SetInputType(0, mt, 0));
+        const HRESULT hrIn = d->t->SetInputType(0, mt, 0);
+        ok = SUCCEEDED(hrIn);
+        if (!ok) LogHr(LV_WARN, L"Телефон", L"Декодер H.264 не принял входной формат", hrIn, L"телефон будет передавать JPEG");
         mt->Release();
     }
     if (!ok) {
@@ -191,7 +198,7 @@ bool H264Decoder::Decode(const uint8_t* data, size_t n, int64_t pts, std::vector
                 continue;
             }
             if (FAILED(hr)) {
-                ++errors;
+                if (++errors == 1) LogHr(LV_WARN, L"Телефон", L"Декодер H.264: кадр не декодирован (ProcessOutput)", hr);
                 SafeRelease(os);
                 if (ob.pSample && ob.pSample != os) ob.pSample->Release();
                 return;
@@ -238,7 +245,7 @@ bool H264Decoder::Decode(const uint8_t* data, size_t n, int64_t pts, std::vector
         drain();
         hr = d->t->ProcessInput(0, in, 0);
     }
-    if (FAILED(hr)) ++errors;
+    if (FAILED(hr) && ++errors == 1) LogHr(LV_WARN, L"Телефон", L"Декодер H.264: кадр не принят (ProcessInput)", hr);
     in->Release();
     drain();
     return got;

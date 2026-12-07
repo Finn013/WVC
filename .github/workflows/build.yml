@@ -55,6 +55,13 @@ jobs:
           name: WVC-zip
           path: dist/WVC.zip
 
+      # 0.17: symbols for crash lines / dumps (not shipped in WVC.zip)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WVC-pdb
+          path: build64/bin/Release/WVC.pdb
+          if-no-files-found: warn
+
   android:
     name: Android (WVC-Phone.apk)
     runs-on: ubuntu-latest

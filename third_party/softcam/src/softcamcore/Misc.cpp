@@ -1,4 +1,5 @@
 #include "Misc.h"
+#include "WvcLog.h"
 
 #include <windows.h>
 #include <cmath>
@@ -126,6 +127,7 @@ SharedMemory::createOrOpen(const char* name, unsigned long size, bool* existed)
         CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, size, name),
         closeHandle);
     const DWORD err = GetLastError();
+    g_lastShmemError = m.m_handle ? 0 : err;
     if (!m.m_handle)
     {
         m.release();
@@ -155,6 +157,10 @@ SharedMemory::mapExisting()
     m_address.reset(
         MapViewOfFile(m_handle.get(), FILE_MAP_WRITE, 0, 0, 0),
         unmap);
+    if (!m_address)
+    {
+        g_lastShmemError = GetLastError();
+    }
     if (m_address)
     {
         MEMORY_BASIC_INFORMATION meminfo;
@@ -191,6 +197,7 @@ SharedMemory::SharedMemory(const char* name)
     m_handle.reset(
         OpenFileMappingA(FILE_MAP_WRITE, false, name),
         closeHandle);
+    g_lastShmemError = m_handle ? 0 : GetLastError();
     if (m_handle)
     {
         mapExisting();

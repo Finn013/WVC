@@ -1,4 +1,4 @@
-// WVC 0.16 — лёгкая виртуальная камера в стиле OBS: сцены, любое число источников, размещение мышью.
+// WVC 0.17 — лёгкая виртуальная камера в стиле OBS: сцены, любое число источников, размещение мышью.
 // Общие объявления для всех файлов приложения.
 #pragma once
 
@@ -40,8 +40,8 @@
 #include <thread>
 #include <vector>
 
-#define WVC_VERSION L"0.16"
-#define WVC_VERSION_NUM 16  // minor number, for the update check
+#define WVC_VERSION L"0.17"
+#define WVC_VERSION_NUM 17  // minor number, for the update check
 
 template <class T> static inline void SafeRelease(T*& p) {
     if (p) {
@@ -63,12 +63,46 @@ std::wstring LowerExt(const std::wstring& f);
 bool IsVideoFile(const std::wstring& f);
 std::wstring Trim(const std::wstring& s);
 
-// log.cpp: ring buffer of recent events + wvc.log next to the exe (rotated at ~1 MB)
-void LogMsg(const std::wstring& m);
+// log.cpp: ring buffer of recent events + wvc.log next to the exe (rotated at ~1 MB).
+// 0.17: every line has a level and a module («[Камера]», «[Веб-камера]», «[Звук]» …); the same line repeated within
+// 10 s is folded into «… повторилось N раз за 10 с». «Подробно» is written only when switched on in the log window.
+enum LogLevel { LV_ERR = 0, LV_WARN = 1, LV_INFO = 2, LV_DEBUG = 3 };
+extern std::atomic<bool> g_logVerbose;
+void LogAt(int level, const wchar_t* module, const std::wstring& m);
+inline void LogE(const wchar_t* module, const std::wstring& m) { LogAt(LV_ERR, module, m); }
+inline void LogW(const wchar_t* module, const std::wstring& m) { LogAt(LV_WARN, module, m); }
+inline void LogI(const wchar_t* module, const std::wstring& m) { LogAt(LV_INFO, module, m); }
+inline void LogD(const wchar_t* module, const std::wstring& m) {
+    if (g_logVerbose) LogAt(LV_DEBUG, module, m);
+}
+std::wstring HrMsg(HRESULT hr);   // "0x80070005 «Отказано в доступе»" (FormatMessage, also Media Foundation texts)
+std::wstring WinErrMsg(DWORD e);  // "ошибка 5 «Отказано в доступе»"
+// "what: 0x… «text» — todo"
+void LogHr(int level, const wchar_t* module, const std::wstring& what, HRESULT hr, const std::wstring& todo = L"");
+void LogWinErr(int level, const wchar_t* module, const std::wstring& what, DWORD err, const std::wstring& todo = L"");
+void LogMsg(const std::wstring& m);  // 0.12–0.16 calls: info / error, the module is taken from the text
 void LogErr(const std::wstring& m);
 std::vector<std::wstring> LogLines();
 std::wstring LogFilePath();
+std::wstring LogDir();
+std::wstring CameraDllLogPath();  // %LOCALAPPDATA%\WVC\camera-dll.log, written by WVCCam.dll inside Zoom & co.
+void LogTick();                   // UI timer (1 s): pending «повторилось N раз», new errors of the camera DLL
+int LogNewErrors();               // errors since the log window was last looked at (status bar counter)
+void LogLoadSettings();           // [Log] Verbose
 void OpenLogWindow();
+// crash.cpp (0.17): crash record + minidump, «last run ended badly» notice, UI hang watchdog
+void CrashInstall();
+std::wstring CrashStartupCheck();  // after the start line; non-empty = tell the user the last run crashed
+void CrashSessionEnd();            // every exit WVC itself knows about
+std::vector<std::wstring> CrashDumpFiles();  // newest first
+void HangWatchStart(HWND main);
+void HangPong();
+void HangExpect(bool on);  // around a known long wait on the UI thread (UAC prompt, report)
+static const UINT WM_WVC_PING = WM_APP + 42;
+static const UINT WM_WVC_CRASHNOTE = WM_APP + 43;
+// report.cpp (0.17): «Собрать отчёт» — zip on the Desktop
+bool BuildReport(HWND owner, std::wstring* path, std::wstring* err);
+std::wstring CameraRegText();  // ui_settings.cpp: registered camera DLLs, for the report
 // update.cpp
 void CheckUpdates(bool manual);  // manual: always shows the result; startup: only when there is a newer one
 static const UINT WM_UPDATE_RESULT = WM_APP + 20;

@@ -8,6 +8,11 @@
 #include <dxgi1_2.h>
 
 namespace {
+std::wstring RectText(const RECT& r) {
+    return std::to_wstring(r.right - r.left) + L"×" + std::to_wstring(r.bottom - r.top) + L" (" + std::to_wstring(r.left) +
+           L"," + std::to_wstring(r.top) + L")";
+}
+
 struct Dup {
     RECT rc{};                 // desktop coordinates
     IDXGIAdapter1* adapter = nullptr;
@@ -52,11 +57,15 @@ struct ScreenCapture::Impl {
     std::wstring lastStatus;
 
     void Enumerate() {
+        LogD(L"Экран", L"Перечисляю мониторы для DXGI");
         for (auto& m : mons) m.ReleaseAll();
         mons.clear();
         enumAt = GetTickCount64();
         IDXGIFactory1* f = nullptr;
-        if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&f)))) return;
+        if (const HRESULT hr = CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&f)); FAILED(hr)) {
+            LogHr(LV_WARN, L"Экран", L"DXGI недоступен (CreateDXGIFactory1)", hr, L"захват экрана идёт через GDI (медленнее)");
+            return;
+        }
         for (UINT a = 0;; ++a) {
             IDXGIAdapter1* ad = nullptr;
             if (f->EnumAdapters1(a, &ad) == DXGI_ERROR_NOT_FOUND) break;
@@ -81,6 +90,13 @@ struct ScreenCapture::Impl {
                     d.unsupported = true;
                     d.why = L"монитор повёрнут";
                 }
+                {
+                    DXGI_ADAPTER_DESC1 ad1{};
+                    ad->GetDesc1(&ad1);
+                    LogD(L"Экран", L"Монитор " + std::wstring(od.DeviceName) + L" " + std::to_wstring(d.rc.right - d.rc.left) + L"×" +
+                                       std::to_wstring(d.rc.bottom - d.rc.top) + L" на «" + ad1.Description + L"»" +
+                                       (d.unsupported ? L" — повёрнут, захват через GDI" : L""));
+                }
                 mons.push_back(d);
             }
             ad->Release();
@@ -99,6 +115,8 @@ struct ScreenCapture::Impl {
             if (FAILED(hr)) {
                 d.failedAt = GetTickCount64();
                 d.why = L"D3D11 недоступен";
+                LogHr(LV_WARN, L"Экран", L"Direct3D 11 не создан для монитора " + RectText(d.rc), hr,
+                      L"захват этого монитора идёт через GDI; обновите драйвер видеокарты");
                 return false;
             }
         }
@@ -109,6 +127,13 @@ struct ScreenCapture::Impl {
             swprintf(b, 64, L"DuplicateOutput 0x%08lX", static_cast<unsigned long>(hr));
             d.why = b;
             if (hr == DXGI_ERROR_UNSUPPORTED) d.unsupported = true;  // e.g. another GPU drives it: stay on GDI
+            const wchar_t* todo = hr == DXGI_ERROR_UNSUPPORTED ? L"монитор на другой видеокарте или режим не поддерживается — работаю через GDI"
+                                  : hr == E_ACCESSDENIED ? L"открыт защищённый рабочий стол (UAC, экран блокировки) — повторю через 2 с"
+                                  : hr == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE ? L"слишком много программ захватывают экран (OBS, Teams?) — повторю через 2 с"
+                                  : hr == DXGI_ERROR_SESSION_DISCONNECTED ? L"сеанс отключён (удалённый рабочий стол?) — повторю через 2 с"
+                                                                          : L"повторю через 2 с, пока работаю через GDI";
+            LogHr(hr == DXGI_ERROR_UNSUPPORTED ? LV_INFO : LV_WARN, L"Экран",
+                  L"Быстрый захват (DXGI) монитора " + RectText(d.rc) + L" не запущен", hr, todo);
             return false;
         }
         DXGI_OUTDUPL_DESC dd{};
@@ -119,16 +144,21 @@ struct ScreenCapture::Impl {
             d.ReleaseDup();
             d.unsupported = true;
             d.why = L"формат экрана не BGRA8";
+            LogI(L"Экран", L"Монитор " + RectText(d.rc) + L" в режиме HDR / не 8 бит (формат " +
+                               std::to_wstring(static_cast<int>(dd.ModeDesc.Format)) + L") — захват через GDI");
             return false;
         }
         if (d.w != d.rc.right - d.rc.left || d.h != d.rc.bottom - d.rc.top) {
             d.ReleaseDup();
             d.failedAt = GetTickCount64();
             d.why = L"размер не совпал";
+            LogW(L"Экран", L"Монитор " + RectText(d.rc) + L": DXGI даёт " + std::to_wstring(d.w) + L"×" + std::to_wstring(d.h) +
+                               L" — меняется разрешение? Повторю через 2 с");
             return false;
         }
         d.buf.assign(static_cast<size_t>(d.w) * d.h * 4, 0);
         d.why.clear();
+        LogI(L"Экран", L"Быстрый захват (DXGI) монитора " + RectText(d.rc) + L" запущен");
         return true;
     }
 
@@ -144,6 +174,10 @@ struct ScreenCapture::Impl {
             d.ReleaseDup();
             d.failedAt = GetTickCount64();
             d.why = hr == DXGI_ERROR_ACCESS_LOST ? L"доступ потерян (смена режима, UAC)" : L"AcquireNextFrame";
+            if (hr == DXGI_ERROR_ACCESS_LOST)
+                LogI(L"Экран", L"Захват монитора " + RectText(d.rc) + L" прерван Windows (смена режима, UAC, полноэкранная игра) — переоткрываю");
+            else
+                LogHr(LV_WARN, L"Экран", L"Кадр экрана не получен (AcquireNextFrame), монитор " + RectText(d.rc), hr, L"переоткрываю через 2 с");
             return;
         }
         if (fi.LastPresentTime.QuadPart != 0 || !d.have) {
@@ -158,10 +192,14 @@ struct ScreenCapture::Impl {
                     td.MiscFlags = 0;
                     td.MipLevels = 1;
                     td.ArraySize = 1;
-                    d.dev->CreateTexture2D(&td, nullptr, &d.gpu);
+                    HRESULT h1 = d.dev->CreateTexture2D(&td, nullptr, &d.gpu);
                     td.Usage = D3D11_USAGE_STAGING;
                     td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-                    d.dev->CreateTexture2D(&td, nullptr, &d.staging);
+                    HRESULT h2 = d.dev->CreateTexture2D(&td, nullptr, &d.staging);
+                    if (FAILED(h1) || FAILED(h2))
+                        LogHr(LV_ERR, L"Экран", L"Нет видеопамяти под копию экрана " + std::to_wstring(td.Width) + L"×" +
+                                                    std::to_wstring(td.Height), FAILED(h1) ? h1 : h2,
+                              L"закройте тяжёлые программы; пока захват через GDI");
                 }
                 if (d.gpu && d.staging) {
                     d.ctx->CopyResource(d.gpu, tex);
@@ -187,7 +225,10 @@ struct ScreenCapture::Impl {
                       static_cast<UINT>(r.bottom), 1};
         d.ctx->CopySubresourceRegion(d.staging, 0, r.left, r.top, 0, d.gpu, 0, &box);
         D3D11_MAPPED_SUBRESOURCE ms{};
-        if (FAILED(d.ctx->Map(d.staging, 0, D3D11_MAP_READ, 0, &ms))) return false;
+        if (const HRESULT hr = d.ctx->Map(d.staging, 0, D3D11_MAP_READ, 0, &ms); FAILED(hr)) {
+            LogHr(LV_WARN, L"Экран", L"Копия экрана не читается (Map)", hr, L"кадр взят через GDI");
+            return false;
+        }
         const size_t rowBytes = static_cast<size_t>(r.right - r.left) * 4;
         const uint8_t* srcBase = static_cast<const uint8_t*>(ms.pData);
         uint8_t* dstBase = d.buf.data();

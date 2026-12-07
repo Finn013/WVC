@@ -466,6 +466,10 @@ const GUID kLowLatencyAttr = {0x9c27891a, 0xed7a, 0x40e1, {0x88, 0xe8, 0xb2, 0x2
 
 struct WebcamInput : Input {
     std::wstring link;
+    std::wstring camName;        // 0.17: for the log («Веб-камера «HD Pro Webcam C920»: …»)
+    bool convWarned = false;     // a frame format Convert cannot handle: said once per session
+    int opens = 0;
+    std::wstring Who() const { return L"«" + (camName.empty() ? link.substr(0, 60) : camName) + L"»"; }
     // the open device: another thread may shut it down so a ReadSample stuck on a busy camera returns at once
     std::mutex smx;
     IMFMediaSource* live = nullptr;
@@ -491,6 +495,13 @@ struct WebcamInput : Input {
     }
     void Run() {
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        for (const auto& c : EnumWebcams())
+            if (_wcsicmp(c.link.c_str(), link.c_str()) == 0) camName = c.name;
+        const int lv = opens++ == 0 ? LV_INFO : LV_DEBUG;  // retries every 3 s: only in «Подробно»
+        if (camName.empty())
+            LogAt(lv == LV_INFO ? LV_WARN : LV_DEBUG, L"Веб-камера",
+                  L"Камера " + Who() + L" сейчас не видна в системе — подключите её; WVC будет пробовать каждые 3 с");
+        LogAt(lv, L"Веб-камера", L"Открываю камеру " + Who());
         for (int round = 0; !stop; ++round) {
             const int r = Session(round);  // 0 stopped / failed, 2 = open again with another format
             if (r != 2) break;
@@ -498,6 +509,8 @@ struct WebcamInput : Input {
         if (!stop) {
             failedAt = GetTickCount64();
             status = 3;
+        } else {
+            LogI(L"Веб-камера", L"Камера " + Who() + L" закрыта");
         }
         CoUninitialize();
     }
@@ -536,13 +549,22 @@ struct WebcamInput : Input {
         UINT32 chosenRate[2] = {0, 1};  // MF_MT_FRAME_RATE the camera accepted
         int result = 0;
         const int autoFps = g_outFps > 0 ? g_outFps : 30;
+        HRESULT hrStep = S_OK;
+        const wchar_t* failStep = nullptr;  // 0.17: which step failed (for the log)
+        convWarned = false;
         do {
-            if (FAILED(MFCreateAttributes(&a, 2))) break;
+            failStep = L"MFCreateAttributes";
+            if (FAILED(hrStep = MFCreateAttributes(&a, 2))) break;
             a->SetGUID(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID);
             a->SetString(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, link.c_str());
             const HRESULT hrOpen = MFCreateDeviceSource(a, &src);
             if (FAILED(hrOpen)) {
-                if (round == 0) LogErr(L"Веб-камера не открылась (" + HrText(hrOpen) + L"): " + link.substr(0, 80));
+                failStep = nullptr;  // logged here
+                if (round == 0)
+                    LogHr(LV_ERR, L"Веб-камера", L"Камера " + Who() + L" не открылась", hrOpen,
+                          static_cast<unsigned>(hrOpen) == 0x80070005u
+                              ? L"Windows запрещает доступ: «Параметры → Конфиденциальность → Камера» — разрешите классическим приложениям"
+                              : L"камеру держит другая программа или она отключена; WVC повторяет каждые 3 с");
                 std::lock_guard<std::mutex> lk(mx);
                 info = BusyText(hrOpen);
                 break;
@@ -553,10 +575,13 @@ struct WebcamInput : Input {
             }
             sessionAt = GetTickCount64();
             CamCtlOpened(link, src);
-            if (FAILED(MFCreateAttributes(&ra, 3))) break;
+            failStep = L"MFCreateAttributes (reader)";
+            if (FAILED(hrStep = MFCreateAttributes(&ra, 3))) break;
             ra->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);
             ra->SetUINT32(kLowLatencyAttr, TRUE);
-            if (FAILED(MFCreateSourceReaderFromMediaSource(src, ra, &rd))) break;
+            failStep = L"MFCreateSourceReaderFromMediaSource";
+            if (FAILED(hrStep = MFCreateSourceReaderFromMediaSource(src, ra, &rd))) break;
+            failStep = nullptr;
             // native formats: every type of every video stream (MJPG, NV12, YUY2, all sizes and rates). A type
             // with the same size but another rate is its own mode (the key holds the rate).
             std::vector<CamMode> modes;
@@ -600,6 +625,8 @@ struct WebcamInput : Input {
             }
             double mfTop = 0;
             for (const auto& m : modes) mfTop = (std::max)(mfTop, m.Fps());
+            if (modes.empty())
+                LogE(L"Веб-камера", L"Камера " + Who() + L" не сообщила ни одного видеорежима — переподключите её или обновите драйвер");
             // Media Foundation shows no more than 30: ask DirectShow (the driver's own list), once per device and run
             std::vector<CamMode> ds;
             bool dsAsked = false;
@@ -736,7 +763,8 @@ struct WebcamInput : Input {
                 const HRESULT hr = rd->SetCurrentMediaType(sn, nullptr, t);
                 t->Release();
                 if (FAILED(hr)) {
-                    LogErr(L"Веб-камера не приняла режим " + m.Label() + L" (" + HrText(hr) + L")");
+                    LogHr(LV_WARN, L"Веб-камера", L"Камера " + Who() + L" не приняла режим " + m.Label(), hr,
+                          L"беру другой режим");
                     return false;
                 }
                 stream = sn;
@@ -781,8 +809,11 @@ struct WebcamInput : Input {
             if (wantRgb) outs = {MFVideoFormat_RGB32};
             else if (chosen.fourcc == L"YUY2") outs = {MFVideoFormat_YUY2, MFVideoFormat_NV12, MFVideoFormat_RGB32};
             else outs = {MFVideoFormat_NV12, MFVideoFormat_YUY2, MFVideoFormat_RGB32};
-            if (FAILED(MFCreateMediaType(&outType))) break;
+            failStep = L"MFCreateMediaType";
+            if (FAILED(hrStep = MFCreateMediaType(&outType))) break;
+            failStep = nullptr;
             bool set = false;
+            HRESULT hrSet = S_OK;
             for (const GUID& g : outs) {
                 // with the size and the camera's rate (so the decoder / processor never halves it), then looser
                 for (int k = 0; k < 3 && !set; ++k) {
@@ -794,14 +825,26 @@ struct WebcamInput : Input {
                         if (!chosenRate[0]) continue;
                         MFSetAttributeRatio(outType, MF_MT_FRAME_RATE, chosenRate[0], chosenRate[1]);
                     }
-                    set = SUCCEEDED(rd->SetCurrentMediaType(stream, nullptr, outType));
+                    hrSet = rd->SetCurrentMediaType(stream, nullptr, outType);
+                    set = SUCCEEDED(hrSet);
                 }
                 if (set) break;
             }
-            if (!set) break;
-            if (FAILED(rd->GetCurrentMediaType(stream, &cur))) break;
+            if (!set) {
+                LogHr(LV_ERR, L"Веб-камера", L"Камера " + Who() + L": режим " + chosen.Label() +
+                                                 L" не преобразуется ни в NV12, ни в YUY2, ни в RGB32", hrSet,
+                      L"выберите другой режим или «Совместимое преобразование» в свойствах источника");
+                break;
+            }
+            failStep = L"GetCurrentMediaType";
+            if (FAILED(hrStep = rd->GetCurrentMediaType(stream, &cur))) break;
+            failStep = nullptr;
             ok = ReadType(cur, &fw, &fh, &defStride, &outSub, &bt709, &full);
+            if (!ok) LogE(L"Веб-камера", L"Камера " + Who() + L" сообщила формат без размера кадра — переподключите её");
         } while (false);
+        if (failStep && FAILED(hrStep))
+            LogHr(LV_ERR, L"Веб-камера", L"Камера " + Who() + L": Media Foundation, шаг " + failStep, hrStep,
+                  L"повтор каждые 3 с; если не проходит — «Перезапустить камеру» или переподключите камеру");
         if (ok) {
             openedMode = wantMode;
             std::wstring outName = outSub == MFVideoFormat_NV12 ? L"NV12" : outSub == MFVideoFormat_YUY2 ? L"YUY2" : L"RGB32";
@@ -809,8 +852,9 @@ struct WebcamInput : Input {
                 std::lock_guard<std::mutex> lk(mx);
                 info = chosen.Label() + (chosen.fourcc == outName ? L"" : L" → " + outName) + (wantMode.empty() ? L" (авто)" : L"");
             }
-            LogMsg(L"Веб-камера открыта: " + chosen.Label() + L" → " + outName + L", кадр " + std::to_wstring(fw) + L"×" +
-                   std::to_wstring(fh) + (wantMode.empty() ? L" (режим выбран автоматически)" : L" (режим из свойств)"));
+            LogI(L"Веб-камера", L"Камера " + Who() + L" открыта: " + chosen.Label() + L" → " + outName + L", кадр " +
+                                   std::to_wstring(fw) + L"×" + std::to_wstring(fh) +
+                                   (wantMode.empty() ? L" (режим выбран автоматически)" : L" (режим из свойств)"));
             ULONGLONG lastPoll = GetTickCount64();
             const ULONGLONG openedAt = lastPoll;
             bool fpsLogged = false;
@@ -823,7 +867,7 @@ struct WebcamInput : Input {
                     bool rgb;
                     CamWanted(link, &m, &rgb);
                     if (m != openedMode || rgb != wantRgb || (m.empty() && g_outFps > 0 && g_outFps != autoFps)) {
-                        LogMsg(L"Веб-камера: меняю режим");
+                        LogI(L"Веб-камера", L"Камера " + Who() + L": меняю режим (изменились свойства или частота вывода)");
                         result = 2;
                         break;
                     }
@@ -836,11 +880,19 @@ struct WebcamInput : Input {
                     SafeRelease(sample);
                     if (stop) break;
                     if (restartNow.exchange(false)) {
-                        LogMsg(L"Веб-камера: перезапуск");
+                        LogI(L"Веб-камера", L"Камера " + Who() + L": перезапуск");
                         result = 2;
                         break;
                     }
-                    LogErr(L"Веб-камера перестала отдавать кадры" + (FAILED(hr) ? L" (" + HrText(hr) + L")" : std::wstring()));
+                    if (FAILED(hr))
+                        LogHr(LV_ERR, L"Веб-камера", L"Камера " + Who() + L" перестала отдавать кадры", hr,
+                              static_cast<unsigned>(hr) == 0xC00DABE1u || static_cast<unsigned>(hr) == 0xC00DABE0u
+                                  ? L"камеру забрала другая программа (Zoom?) или её отключили; WVC подхватит её сама"
+                                  : L"переоткрываю через 3 с");
+                    else
+                        LogE(L"Веб-камера", L"Камера " + Who() + L" перестала отдавать кадры (" +
+                                                ((flags & MF_SOURCE_READERF_ENDOFSTREAM) ? L"конец потока" : L"ошибка потока") +
+                                                L") — переоткрываю через 3 с");
                     std::lock_guard<std::mutex> lk(mx);
                     info = BusyText(hr);
                     break;
@@ -914,6 +966,12 @@ struct WebcamInput : Input {
             const size_t need = static_cast<size_t>(std::labs(pitch)) * fh * (nv12 ? 3 : 2) / 2;
             scan0 = pitch < 0 ? raw + static_cast<size_t>(fh - 1) * static_cast<size_t>(-pitch) : raw;
             if (len < (nv12 || yuy2 ? need : static_cast<size_t>(std::labs(pitch)) * fh)) scan0 = nullptr;
+        }
+        if (!(scan0 && (nv12 || yuy2 || sub == MFVideoFormat_RGB32) && std::labs(pitch) >= minPitch) && !convWarned) {
+            convWarned = true;
+            LogW(L"Веб-камера", L"Камера " + Who() + L": кадр не разобран (формат " + FourccOf(sub) + L", строка " +
+                                   std::to_wstring(pitch) + L" байт, буфер " + std::to_wstring(len) +
+                                   L") — включите «Совместимое преобразование» в свойствах источника");
         }
         if (scan0 && (nv12 || yuy2 || sub == MFVideoFormat_RGB32) && std::labs(pitch) >= minPitch) {
             auto f = NewFrame(static_cast<int>(fw), static_cast<int>(fh));
@@ -1069,6 +1127,9 @@ struct MediaInput : Input {
             }
             if (n == 1 && ok) Wait(static_cast<ULONGLONG>(seconds) * 1000);
         }
+        if (!ok && !stop)
+            LogW(L"Медиа", L"GIF не показан: «" + FileNameOf(f) + L"»" + (dec ? L" (кадр не декодируется)" : L" (файл не открылся)") +
+                               L" — пересохраните GIF или выберите другой файл");
         SafeRelease(dec);
         SafeRelease(fac);
         return ok;
@@ -1082,22 +1143,36 @@ struct MediaInput : Input {
         bool ok = false;
         UINT32 fw = 0, fh = 0;
         LONG defStride = 0;
+        HRESULT hr0 = S_OK;
+        const wchar_t* step = L"";
         do {
-            if (FAILED(MFCreateAttributes(&ra, 1))) break;
+            step = L"MFCreateAttributes";
+            if (FAILED(hr0 = MFCreateAttributes(&ra, 1))) break;
             ra->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);
-            if (FAILED(MFCreateSourceReaderFromURL(f.c_str(), ra, &rd))) break;
+            step = L"файл не открылся (нет файла или формат не поддерживается Windows)";
+            if (FAILED(hr0 = MFCreateSourceReaderFromURL(f.c_str(), ra, &rd))) break;
             rd->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE);
             rd->SetStreamSelection(stream, TRUE);
-            if (FAILED(MFCreateMediaType(&outType))) break;
+            step = L"MFCreateMediaType";
+            if (FAILED(hr0 = MFCreateMediaType(&outType))) break;
             outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
             outType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
-            if (FAILED(rd->SetCurrentMediaType(stream, nullptr, outType))) break;
-            if (FAILED(rd->GetCurrentMediaType(stream, &cur))) break;
+            step = L"нет декодера для видео в этом файле";
+            if (FAILED(hr0 = rd->SetCurrentMediaType(stream, nullptr, outType))) break;
+            step = L"GetCurrentMediaType";
+            if (FAILED(hr0 = rd->GetCurrentMediaType(stream, &cur))) break;
             MFGetAttributeSize(cur, MF_MT_FRAME_SIZE, &fw, &fh);
             UINT32 st = 0;
             if (SUCCEEDED(cur->GetUINT32(MF_MT_DEFAULT_STRIDE, &st))) defStride = static_cast<LONG>(st);
             ok = fw && fh;
+            step = L"в файле нет видеодорожки";
+            hr0 = ok ? S_OK : E_FAIL;
         } while (false);
+        if (!ok)
+            LogHr(LV_WARN, L"Медиа", L"Видео не воспроизводится: «" + FileNameOf(f) + L"» (" + step + L")", hr0,
+                  L"перекодируйте в MP4 (H.264) или установите кодеки (HEVC / Media Feature Pack)");
+        else
+            LogD(L"Медиа", L"Видео «" + FileNameOf(f) + L"»: " + std::to_wstring(fw) + L"×" + std::to_wstring(fh));
         bool played = false;
         if (ok) {
             std::vector<uint8_t> local(static_cast<size_t>(fw) * fh * 4);
@@ -1109,6 +1184,9 @@ struct MediaInput : Input {
                 IMFSample* sample = nullptr;
                 HRESULT hr = rd->ReadSample(stream, 0, &si, &flags, &ts, &sample);
                 if (FAILED(hr) || (flags & (MF_SOURCE_READERF_ERROR | MF_SOURCE_READERF_ENDOFSTREAM))) {
+                    if (FAILED(hr) || (flags & MF_SOURCE_READERF_ERROR))
+                        LogHr(LV_WARN, L"Медиа", L"Ошибка чтения видео «" + FileNameOf(f) + L"»", FAILED(hr) ? hr : E_FAIL,
+                              L"файл повреждён? Перехожу к следующему");
                     SafeRelease(sample);
                     break;
                 }
@@ -1183,9 +1261,12 @@ struct MediaInput : Input {
             else if (LowerExt(f) == L"gif") ok = PlayGif(f);
             else ok = PlayImage(f);
             if (stop) break;
+            LogD(L"Медиа", (ok ? L"Показан файл «" : L"Пропущен файл «") + FileNameOf(f) + L"»");
             if (ok) {
                 failedInRow = 0;
             } else if (++failedInRow >= n) {
+                LogE(L"Медиа", L"Ни один файл источника не показывается (" + std::to_wstring(n) +
+                                   L" шт.) — проверьте, что файлы на месте; повтор через 2 с");
                 status = 3;
                 failedInRow = 0;
                 Wait(2000);
@@ -1421,6 +1502,8 @@ int AdbRun(const std::wstring& args, std::string* out, DWORD timeoutMs, const st
     CloseHandle(wr);
     if (nul) CloseHandle(nul);
     if (!ok) {
+        LogWinErr(LV_ERR, L"Телефон", L"adb.exe не запустился (" + exe + L")", GetLastError(),
+                  L"распакуйте WVC.zip целиком; антивирус мог заблокировать adb");
         CloseHandle(rd);
         return -1;
     }
@@ -1446,7 +1529,9 @@ int AdbRun(const std::wstring& args, std::string* out, DWORD timeoutMs, const st
             break;
         }
         if ((stop && stop->load()) || GetTickCount64() - t0 > timeoutMs) {
-            TerminateProcess(pi.hProcess, 1);
+            if (!(stop && stop->load()))
+                LogW(L"Телефон", L"adb не ответил за " + std::to_wstring(timeoutMs / 1000) + L" с (adb " + args.substr(0, 60) +
+                                     L") — закройте Android Studio / scrcpy или переподключите кабель");
             WaitForSingleObject(pi.hProcess, 1000);
             break;
         }
@@ -1623,6 +1708,7 @@ struct PhoneInput : Input {
                 wantSrc = src;
             }
             if (src < 0) Clear();  // no picture now: show the card
+            if (changed) LogI(L"Телефон", L"Телефон: источник «" + st + L"»" + (src < 0 ? L" (нет картинки)" : L""));
             if (changed && g_notify) PostMessageW(g_notify, WM_PHONE_STATE, 0, 0);
         } else if (t.rfind("RES ", 0) == 0) {
             const int r = std::atoi(t.c_str() + 4) >= 1080 ? 1 : 0;
@@ -1637,7 +1723,9 @@ struct PhoneInput : Input {
             info = L"телефон: " + PhoneW(t.substr(4)) + L" к/с";
         } else if (t.rfind("CODEC ", 0) == 0) {
             std::lock_guard<std::mutex> lk(pmx);
-            codec = t.substr(6) == "h264" ? L"H.264" : L"JPEG";
+            const std::wstring c = t.substr(6) == "h264" ? L"H.264" : L"JPEG";
+            if (c != codec) LogI(L"Телефон", L"Телефон: кодек " + c);
+            codec = c;
         }
     }
     int UsbPrepare(const std::wstring& prefSerial, std::wstring* model, std::wstring* serialOut, std::wstring* e) {
@@ -1665,6 +1753,11 @@ struct PhoneInput : Input {
                 changed = devs[i].serial != g_usbDevs[i].serial || devs[i].state != g_usbDevs[i].state ||
                           devs[i].model != g_usbDevs[i].model;
             g_usbDevs = devs;
+        }
+        if (changed) {
+            std::wstring t;
+            for (const auto& d : devs) t += (t.empty() ? L"" : L"; ") + d.serial + L" (" + d.state + (d.model.empty() ? L"" : L", " + d.model) + L")";
+            LogI(L"Телефон", L"Телефоны по USB (adb): " + (t.empty() ? std::wstring(L"нет") : t));
         }
         if (changed && g_notify) PostMessageW(g_notify, WM_PHONE_USBLIST, 0, 0);
         const AdbDev* pick = nullptr;
@@ -1770,12 +1863,23 @@ struct PhoneInput : Input {
         }
         if (s != INVALID_SOCKET) {
             status = 2;
-            LogMsg(L"Телефон подключён: " + link);
+            {
+                std::wstring nm;
+                {
+                    std::lock_guard<std::mutex> lk(pmx);
+                    nm = usb ? usbModel : name;
+                }
+                LogI(L"Телефон", L"Телефон подключён: " + (usb ? L"USB, " + serial : L"Wi-Fi, " + link) +
+                                     (nm.empty() ? L"" : L" («" + nm + L"»)"));
+            }
             if (g_hideGlare && wantSrc < 2) gateArm = true;
             const int codecMode = wantCodec;
             if (g_h264Avail < 0) {
                 H264Decoder probe;
                 g_h264Avail = probe.Init() ? 1 : 0;
+                if (!g_h264Avail)
+                    LogW(L"Телефон", L"Декодер H.264 Windows недоступен — телефон будет передавать JPEG (больше трафика). "
+                                     L"В Windows N установите «Media Feature Pack»");
             }
             const bool tryH264 = codecMode != 1 && g_h264Avail == 1 && !forceJpeg;
             {  // first the codec, so the phone starts in the right mode
@@ -1982,6 +2086,13 @@ struct PhoneInput : Input {
         {
             std::lock_guard<std::mutex> lk(pmx);
             if (!stop) err = e;
+        }
+        if (!stop) {
+            const std::wstring where = usb ? L"USB" : L"Wi-Fi " + link;
+            if (gotAny) LogW(L"Телефон", L"Телефон (" + where + L") отключился" + (e.empty() ? L"" : L": " + e) + L" — переподключаюсь");
+            else LogW(L"Телефон", L"Телефон (" + where + L") не подключён" + (e.empty() ? L"" : L": " + e) + L" — повторю через 3 с");
+        } else if (gotAny) {
+            LogI(L"Телефон", L"Телефон отключён (" + (usb ? std::wstring(L"USB") : L"Wi-Fi " + link) + L")");
         }
         Clear();
         recvFpsX10 = 0;

@@ -1083,6 +1083,25 @@ bool LoadProjectFromIni(const IniDoc& d, Project* p, std::wstring* note) {
     p->cur = std::clamp(p->cur, 0, n - 1);
     if (p->next >= n || p->next == p->cur) p->next = -1;
     if (p->next < 0 && n > 1) p->next = p->cur == 0 ? 1 : 0;
+    // 0.17: what was loaded (for the log)
+    size_t items = 0, missing = 0;
+    for (const auto& sc : p->scenes)
+        for (const auto& it : sc.items) {
+            ++items;
+            if (it.type == IT_IMAGE && !it.image.empty() && GetFileAttributesW(it.image.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                ++missing;
+                LogW(L"Настройки", L"Картинка источника «" + it.name + L"» не найдена: " + it.image);
+            }
+            if (it.type == IT_MEDIA)
+                for (const auto& f : it.media)
+                    if (GetFileAttributesW(f.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                        ++missing;
+                        LogW(L"Настройки", L"Файл источника «" + it.name + L"» не найден: " + f);
+                    }
+        }
+    LogI(L"Настройки", L"Настройки загружены: сцен " + std::to_wstring(n) + L", источников " + std::to_wstring(items) +
+                           (missing ? L", не найдено файлов: " + std::to_wstring(missing) : L"") +
+                           (note->empty() ? L"" : L" (перенесены из старой версии)"));
     return true;
 }
 

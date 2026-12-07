@@ -50,6 +50,13 @@ private:
     CCritSec    m_critsec;
     FrameBuffer m_frame_buffer;
     unsigned long m_last_open_try = 0;  // WVC: GetTickCount of the last attempt to find the sender
+    // WVC 0.17: what the log last said about WVC's shared block: 0 nothing yet, 1 connected, 2 WVC not running,
+    // 3 WVC's camera inactive (closing / restarting), 4 error opening it (m_fb_err)
+    int           m_fb_state = 0;
+    unsigned long m_fb_err = 0;
+public:
+    void          noteBlockState(int state, unsigned long err = 0);
+private:
 
     CCritSec    m_fmt_lock;
     std::vector<VideoFormat> m_formats;
@@ -125,6 +132,11 @@ private:
     Timer   m_run_timer;                         // since the first sample of this run
     Timer   m_pace_timer;                        // since the last delivered sample
     bool    m_first_sample = true;
+    // WVC 0.17: for camera-dll.log (counted per run of the stream, logged when it stops)
+    unsigned long long m_cnt_wvc = 0, m_cnt_placeholder = 0, m_cnt_repeat = 0;
+    bool    m_warned_small = false, m_warned_ptr = false, m_warned_layout = false;
+    unsigned long long m_stall_from = 0;         // GetTickCount64 since WVC's frames stopped changing (0 = they come)
+    bool    m_stall_logged = false;
 
     Softcam*        getParent();
 };

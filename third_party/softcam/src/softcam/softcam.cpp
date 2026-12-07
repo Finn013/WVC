@@ -5,6 +5,7 @@
 
 #include <softcamcore/DShowSoftcam.h>
 #include <softcamcore/SenderAPI.h>
+#include <softcamcore/WvcLog.h>
 
 
 // WVC Camera {32E48B39-D01F-4852-9568-C345CD9082BE}
@@ -72,7 +73,30 @@ CFactoryTemplate g_Templates[] =
 int g_cTemplates = sizeof(g_Templates) / sizeof(g_Templates[0]);
 
 
+static HRESULT RegisterImpl();
+static HRESULT UnregisterImpl();
+
 STDAPI DllRegisterServer()
+{
+    const HRESULT hr = RegisterImpl();
+    if (SUCCEEDED(hr))
+        softcam::wvcLog(softcam::WL_INFO, L"Камера «WVC Camera» зарегистрирована в Windows (%ls)", sizeof(void*) == 8 ? L"64-бит" : L"32-бит");
+    else
+        softcam::wvcLog(softcam::WL_ERR, L"Регистрация «WVC Camera» не удалась: 0x%08lX (нужны права администратора)", (unsigned long)hr);
+    return hr;
+}
+
+STDAPI DllUnregisterServer()
+{
+    const HRESULT hr = UnregisterImpl();
+    if (SUCCEEDED(hr))
+        softcam::wvcLog(softcam::WL_INFO, L"Камера «WVC Camera» удалена из Windows (%ls)", sizeof(void*) == 8 ? L"64-бит" : L"32-бит");
+    else
+        softcam::wvcLog(softcam::WL_WARN, L"Удаление «WVC Camera» из Windows: 0x%08lX", (unsigned long)hr);
+    return hr;
+}
+
+static HRESULT RegisterImpl()
 {
     HRESULT hr = AMovieDllRegisterServer2(TRUE);
     if (FAILED(hr))
@@ -112,7 +136,7 @@ STDAPI DllRegisterServer()
     return hr;
 }
 
-STDAPI DllUnregisterServer()
+static HRESULT UnregisterImpl()
 {
     HRESULT hr = AMovieDllRegisterServer2(FALSE);
     if (FAILED(hr))

@@ -4,6 +4,7 @@
 
 #include "FrameBuffer.h"
 #include "Misc.h"
+#include "WvcLog.h"
 
 
 namespace {
@@ -33,6 +34,7 @@ CameraHandle    CreateCamera(int width, int height, float framerate)
             return camera;
         }
         delete camera;
+        softcam::wvcLog(softcam::WL_ERR, L"Камера не создана: в этом процессе уже есть камера");
     }
     return nullptr;
 }
@@ -44,6 +46,7 @@ void            DeleteCamera(CameraHandle camera)
     {
         target->m_frame_buffer.deactivate();
         delete target;
+        softcam::wvcLog(softcam::WL_INFO, L"Камера закрыта отправителем (приложения показывают заставку)");
     }
 }
 

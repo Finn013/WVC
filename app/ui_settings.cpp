@@ -70,7 +70,8 @@ void LoadHotkeys() {
 
 void SaveHotkeysToIni() {
     for (int i = 0; i < HA_COUNT; ++i) g_ini.SetInt(L"WVC", L"HK" + std::to_wstring(i), static_cast<int>(g_hk[i]));
-    g_ini.Save(IniPath());
+    g_ini.Save(IniPath());  // a failure is logged by IniDoc::Save
+    LogI(L"Горячие клавиши", L"Горячие клавиши сохранены");
 }
 
 void UnregisterHotkeys(HWND hwnd) {
@@ -83,11 +84,18 @@ void RegisterHotkeys(HWND hwnd) {
     for (int i = 0; i < HA_COUNT; ++i) {
         if (!g_hk[i]) continue;
         if (!RegisterHotKey(hwnd, i + 1, HkMods(g_hk[i]) | MOD_NOREPEAT, HkVk(g_hk[i]))) {
+            const DWORD e = GetLastError();
             if (!busy.empty()) busy += L", ";
             busy += HotkeyName(g_hk[i]);
+            LogWinErr(LV_WARN, L"Горячие клавиши",
+                      L"Клавиша " + HotkeyName(g_hk[i]) + L" («" + kHotkeys[i].name + L"») не зарегистрирована", e,
+                      L"её заняла другая программа; выберите другую в «Настройки → Горячие клавиши»");
         }
     }
     g_hotkeyNote = busy.empty() ? L"" : L"Клавиши заняты другой программой: " + busy;
+    int n = 0;
+    for (int i = 0; i < HA_COUNT; ++i) n += g_hk[i] ? 1 : 0;
+    LogD(L"Горячие клавиши", L"Зарегистрировано клавиш: " + std::to_wstring(n) + (busy.empty() ? L"" : L", заняты: " + busy));
 }
 
 static WORD ToHotkeyCtl(UINT v) {
@@ -128,7 +136,11 @@ bool AutostartOn() {
 
 bool SetAutostart(bool on) {
     HKEY k;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_SET_VALUE, &k) != ERROR_SUCCESS) return false;
+    if (const LONG orc = RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_SET_VALUE, &k); orc != ERROR_SUCCESS) {
+        LogWinErr(LV_ERR, L"Настройки", L"Автозапуск: раздел Run в реестре не открылся", static_cast<DWORD>(orc),
+                  L"возможно, его блокирует антивирус или политика компьютера");
+        return false;
+    }
     LONG rc;
     if (on) {
         const std::wstring v = L"\"" + ExePath() + L"\" --tray";
@@ -139,6 +151,8 @@ bool SetAutostart(bool on) {
         if (rc == ERROR_FILE_NOT_FOUND) rc = ERROR_SUCCESS;
     }
     RegCloseKey(k);
+    if (rc == ERROR_SUCCESS) LogI(L"Настройки", on ? L"Автозапуск с Windows включён" : L"Автозапуск с Windows выключен");
+    else LogWinErr(LV_ERR, L"Настройки", L"Автозапуск не изменён", static_cast<DWORD>(rc));
     return rc == ERROR_SUCCESS;
 }
 
@@ -165,22 +179,34 @@ int DoRegisterCamera(bool reg) {
     const std::wstring dir = ExeDir();
     const std::wstring dll64 = dir + L"\\WVCCam.dll";
     const std::wstring dll32 = dir + L"\\WVCCam32.dll";
+    const wchar_t* act = reg ? L"Установка камеры" : L"Удаление камеры";
     HMODULE h = LoadLibraryW(dll64.c_str());
-    if (!h) return 10;
+    if (!h) {
+        LogWinErr(LV_ERR, L"Камера", std::wstring(act) + L": WVCCam.dll не загрузилась (" + dll64 + L")", GetLastError(),
+                  L"распакуйте WVC.zip целиком; проверьте, не удалил ли файл антивирус");
+        return 10;
+    }
     auto fn = reinterpret_cast<PFN_DllRegister>(GetProcAddress(h, reg ? "DllRegisterServer" : "DllUnregisterServer"));
     if (!fn) {
+        LogE(L"Камера", std::wstring(act) + L": в WVCCam.dll нет функции регистрации — файл повреждён или чужой");
         FreeLibrary(h);
         return 11;
     }
     HRESULT hr = fn();
     FreeLibrary(h);
+    if (FAILED(hr)) LogHr(reg ? LV_ERR : LV_WARN, L"Камера", std::wstring(act) + L" (64-бит) не удалась", hr,
+                          L"нужны права администратора");
+    else LogI(L"Камера", std::wstring(act) + L" (64-бит): готово, " + dll64);
     if (FAILED(hr) && reg) return 12;
     int result = 0;
     if (GetFileAttributesW(dll32.c_str()) != INVALID_FILE_ATTRIBUTES) {
         wchar_t wow[MAX_PATH] = {};
         if (GetSystemWow64DirectoryW(wow, MAX_PATH)) {
             std::wstring cmd = L"\"" + std::wstring(wow) + L"\\regsvr32.exe\" /s " + (reg ? L"" : L"/u ") + L"\"" + dll32 + L"\"";
-            if (RunWait(cmd) != 0 && reg) result = 2;
+            const int rc32 = RunWait(cmd);
+            if (rc32 != 0) LogW(L"Камера", std::wstring(act) + L" (32-бит, regsvr32): код " + std::to_wstring(rc32) +
+                                               L" — 32-битные программы могут не видеть камеру");
+            if (rc32 != 0 && reg) result = 2;
         }
     }
     return result;
@@ -195,7 +221,12 @@ static int RunElevated(const wchar_t* args) {
     sei.lpFile = exe.c_str();
     sei.lpParameters = args;
     sei.nShow = SW_HIDE;
-    if (!ShellExecuteExW(&sei) || !sei.hProcess) return GetLastError() == ERROR_CANCELLED ? -2 : -1;
+    if (!ShellExecuteExW(&sei) || !sei.hProcess) {
+        const DWORD e = GetLastError();
+        if (e == ERROR_CANCELLED) LogW(L"Камера", L"Запрос прав администратора отклонён (UAC) — камера не изменена");
+        else LogWinErr(LV_ERR, L"Камера", L"Не удалось запустить WVC с правами администратора", e);
+        return e == ERROR_CANCELLED ? -2 : -1;
+    }
     WaitForSingleObject(sei.hProcess, INFINITE);
     DWORD code = 1;
     GetExitCodeProcess(sei.hProcess, &code);
@@ -292,6 +323,16 @@ int CameraInstallState() {
 
 static std::wstring VerText(const std::wstring& v) { return v.empty() ? L"без версии (0.13 или старше)" : v; }
 
+// 0.17: for «Собрать отчёт»
+std::wstring CameraRegText() {
+    const CamRegCheck c = CheckCamReg();
+    return L"  Рядом с WVC.exe: " + c.mine64 + L", версия " + VerText(c.myVer64) + L"; WVCCam32.dll: " + VerText(c.myVer32) +
+           L"\r\n  В реестре, 64-бит: " + (c.reg64.empty() ? std::wstring(L"не зарегистрирована") : c.reg64 + L", версия " + VerText(c.ver64)) +
+           (c.bad64 ? L" — НЕ совпадает" : L"") + L"\r\n  В реестре, 32-бит: " +
+           (c.reg32.empty() ? std::wstring(L"не зарегистрирована") : c.reg32 + L", версия " + VerText(c.ver32)) +
+           (c.bad32 ? L" — НЕ совпадает" : L"") + L"\r\n";
+}
+
 // at startup: write what is registered to the log; offer to re-register when it is not this folder's DLL
 void CheckCameraRegistration() {
     const CamRegCheck c = CheckCamReg();
@@ -335,9 +376,15 @@ void CheckCameraRegistration() {
 void DoInstall(bool install) {
     if (!install && MessageBoxW(g_main, L"Удалить камеру «WVC Camera» из системы?", L"WVC", MB_YESNO | MB_ICONQUESTION) != IDYES)
         return;
+    LogI(L"Камера", install ? L"Установка камеры в Windows (нажата кнопка / согласие)" : L"Удаление камеры из Windows");
+    HangExpect(true);  // the UAC prompt keeps the UI thread waiting
     const int rc = RunElevated(install ? L"--register" : L"--unregister");
+    HangExpect(false);
     g_camRegAt = 0;
     if (rc == -2) return;
+    if (rc == 0) LogI(L"Камера", install ? L"Камера установлена" : L"Камера удалена");
+    else LogE(L"Камера", std::wstring(install ? L"Установка" : L"Удаление") + L" камеры завершилась с кодом " + std::to_wstring(rc) +
+                             L" (10/11 — WVCCam.dll не загрузилась, 12 — регистрация отклонена, 2 — не встала 32-битная часть)");
     wchar_t buf[256];
     if (install) {
         if (rc == 0)
@@ -380,10 +427,14 @@ void DoExportJson(HWND owner) {
     std::wstring path;
     if (!PickJson(owner, true, &path)) return;
     SaveProject();
-    if (IniToJsonFile(g_ini, path))
+    if (IniToJsonFile(g_ini, path)) {
+        LogI(L"Настройки", L"Настройки сохранены в JSON: " + path);
         MessageBoxW(owner, L"Все настройки (сцены, источники, кадр, клавиши) сохранены в файл.", L"WVC", MB_ICONINFORMATION);
-    else
-        MessageBoxW(owner, L"Не удалось записать файл.", L"WVC", MB_ICONERROR);
+    } else {
+        const DWORD e = GetLastError();
+        LogWinErr(LV_ERR, L"Настройки", L"Не удалось записать JSON " + path, e, L"выберите другую папку");
+        MessageBoxW(owner, (L"Не удалось записать файл: " + WinErrMsg(e)).c_str(), L"WVC", MB_ICONERROR);
+    }
 }
 
 void DoImportJson(HWND owner) {
@@ -391,6 +442,7 @@ void DoImportJson(HWND owner) {
     if (!PickJson(owner, false, &path)) return;
     IniDoc doc;
     if (!JsonFileToIni(path, &doc, &err)) {
+        LogE(L"Настройки", L"JSON не загружен (" + path + L"): " + err);
         MessageBoxW(owner, err.c_str(), L"WVC", MB_ICONERROR);
         return;
     }
@@ -408,6 +460,7 @@ void DoImportJson(HWND owner) {
     ++g_projVer;
     SaveProject();
     ReloadAfterImport();
+    LogI(L"Настройки", L"Настройки загружены из JSON: " + path + (note.empty() ? L"" : L" (" + note + L")"));
     SetNote(note.empty() ? L"Настройки загружены из файла." : note);
 }
 
@@ -438,8 +491,11 @@ static std::wstring PlaceholderDir() {
 
 bool WritePlaceholder(const std::wstring& image) {
     HKEY k;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\WVC", 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) != ERROR_SUCCESS)
+    if (const LONG rc = RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\WVC", 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr);
+        rc != ERROR_SUCCESS) {
+        LogWinErr(LV_ERR, L"Камера", L"Заставка: раздел HKCU\\Software\\WVC не открылся", static_cast<DWORD>(rc));
         return false;
+    }
     bool ok = true;
     if (image.empty()) {
         RegDeleteValueW(k, L"Placeholder");

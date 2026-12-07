@@ -1234,6 +1234,13 @@ bool OpenProperties(int uid, bool isNew) {
     if (st.ok) {
         Push();
         SaveProject();
+        std::wstring what;
+        const Item& e = st.edit;
+        if (e.type == IT_WEBCAM) what = L", камера «" + e.camName + L"»";
+        else if (e.type == IT_PHONE) what = e.phoneConn == 1 ? L", телефон по USB" : L", телефон Wi-Fi " + e.phoneIp;
+        else if (e.type == IT_WINDOW) what = L", окно «" + e.winTitle.substr(0, 60) + L"»";
+        else if (e.type == IT_MEDIA) what = L", файлов: " + std::to_wstring(e.media.size());
+        LogI(L"Сцены", L"Свойства источника «" + e.name + L"» (" + kTypeNames[std::clamp(e.type, 0, IT_COUNT - 1)] + L") сохранены" + what);
     } else {
         // Отмена: everything back as it was (a just added source stays, with its first settings)
         const Item o = st.orig;
@@ -1289,6 +1296,8 @@ void AddSourceOfType(int type) {
         sc->items.push_back(it);
     });
     if (!uid) return;
+    LogI(L"Сцены", std::wstring(L"Добавлен источник: ") + kTypeNames[std::clamp(type, 0, IT_COUNT - 1)] +
+                       (type == IT_WEBCAM && cams.empty() ? L" (веб-камер в системе нет)" : L""));
     UiSelect(uid);
     OpenProperties(uid, true);
 }

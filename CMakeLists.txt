@@ -37,6 +37,7 @@ add_library(softcamcore STATIC
     ${SC}/softcamcore/Misc.cpp
     ${SC}/softcamcore/SenderAPI.cpp
     ${SC}/softcamcore/Watchdog.cpp
+    ${SC}/softcamcore/WvcLog.cpp
 )
 target_include_directories(softcamcore PUBLIC ${SC} ${SC}/softcamcore)
 target_link_libraries(softcamcore PUBLIC baseclasses)
@@ -57,8 +58,11 @@ endif()
 if(CMAKE_SIZEOF_VOID_P EQUAL 8)
     add_executable(WVC WIN32 app/ui_main.cpp app/ui_props.cpp app/ui_settings.cpp app/model.cpp app/render.cpp
         app/inputs.cpp app/h264.cpp app/util.cpp app/transition.cpp app/log.cpp app/update.cpp app/undo.cpp app/docks.cpp
-        app/fastimg.cpp app/capture.cpp app/audio.cpp app/app.rc app/app.manifest)
+        app/fastimg.cpp app/capture.cpp app/audio.cpp app/crash.cpp app/report.cpp app/app.rc app/app.manifest)
     target_compile_definitions(WVC PRIVATE NOMINMAX)
+    # 0.17: WVC.pdb (CI artifact only, not in WVC.zip) — turns «WVC.exe+0x1234» from a crash line / dump into a source line
+    target_compile_options(WVC PRIVATE /Zi)
+    target_link_options(WVC PRIVATE /DEBUG /OPT:REF /OPT:ICF)
     target_link_libraries(WVC PRIVATE user32 gdi32 shell32 advapi32 comctl32 ole32 dwmapi comdlg32 windowscodecs uxtheme mfplat mf mfreadwrite mfuuid ws2_32 iphlpapi msimg32 winhttp strmiids winmm d3d11 dxgi version)
     add_dependencies(WVC wvccam)
 endif()

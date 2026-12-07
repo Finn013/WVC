@@ -74,6 +74,7 @@ std::wstring Hr(HRESULT hr) {
     default: break;
     }
     if (n) s += std::wstring(L" — ") + n;
+    else s = HrMsg(hr);  // 0.17: the Windows text of any other code
     return s;
 }
 

@@ -35,8 +35,9 @@ static void ArmExitWatchdog(DWORD ms, const wchar_t* step) {
             const std::wstring m = std::wstring(L"WVC: выход завис (шаг «") + g_exitStep.load() +
                                    L"») — процесс завершён принудительно (сторожевой таймер)";
             // the log may itself be what hangs: write it from another thread and do not wait long
-            std::thread([m] { LogErr(m); }).detach();
+            std::thread([m] { LogE(L"Программа", m); }).detach();
             Sleep(300);
+            CrashSessionEnd();  // 0.17: a known (logged) exit, not «ended from outside»
             TerminateProcess(GetCurrentProcess(), 2);
         }
     }).detach();
@@ -190,7 +191,7 @@ enum {
 const UINT WM_TRAY = WM_APP + 1;
 const UINT WM_FRAME_DONE = WM_APP + 7;
 const UINT WM_WVC_SHOW = WM_APP + 41;  // 0.15: a second WVC.exe asks the running one to show its window
-const UINT_PTR kTimerStatus = 1, kTimerPreview = 2, kTimerFollow = 3;
+const UINT_PTR kTimerStatus = 1, kTimerPreview = 2, kTimerFollow = 3, kTimerDevices = 4;
 
 HWND g_c[IDC_LAST] = {};
 NOTIFYICONDATAW g_nid{};
@@ -207,6 +208,8 @@ struct DockGeo {
 DockGeo g_dg[DOCK_COUNT];
 
 RECT g_statusRect{};
+RECT g_errBadge{};     // 0.17: «⚠ N ошибок» at the right of the status bar (click = log)
+int g_errShown = -1;
 int g_titleH = 22;
 
 HWND C(int id) { return g_c[id]; }
@@ -433,13 +436,16 @@ void PaintPublished(HDC dc, Published& pub, const RECT& area, RECT* drawn) {
 // Scenes and items: actions
 // ---------------------------------------------------------------------------
 void SetProgramScene(int idx) {
+    std::wstring name;
     ProjEdit([&](Project& p) {
         const int n = static_cast<int>(p.scenes.size());
         if (idx < 0 || idx >= n || idx == p.cur) return;
         const int old = p.cur;
         p.cur = idx;
         if (p.next == idx) p.next = old;
+        name = p.scenes[static_cast<size_t>(idx)].name;
     });
+    if (!name.empty()) LogI(L"Сцены", L"В эфире сцена «" + name + L"»");
     g_selUid = 0;
     UiRefresh();
 }
@@ -626,6 +632,7 @@ static void ItemCommand(int uid, int cmd) {
             if (p.out.nativeUid == uid && !FindItem(p, uid)) p.out.native = false;
         });
         if (g_selUid == uid) g_selUid = 0;
+        LogI(L"Сцены", L"Удалён источник «" + name + L"»");
         UiRefresh();
         return;
     }
@@ -693,7 +700,10 @@ static void ItemCommand(int uid, int cmd) {
         case ID_M_DOWN:
             if (i > 0) std::swap(v[static_cast<size_t>(i)], v[static_cast<size_t>(i - 1)]);
             break;
-        case ID_M_VIS: v[static_cast<size_t>(i)].visible = !v[static_cast<size_t>(i)].visible; break;
+        case ID_M_VIS:
+            v[static_cast<size_t>(i)].visible = !v[static_cast<size_t>(i)].visible;
+            LogD(L"Сцены", L"Источник «" + v[static_cast<size_t>(i)].name + (v[static_cast<size_t>(i)].visible ? L"» показан" : L"» скрыт"));
+            break;
         case ID_M_LOCK: v[static_cast<size_t>(i)].locked = !v[static_cast<size_t>(i)].locked; break;
         case ID_M_DUP: {
             Item c = v[static_cast<size_t>(i)];
@@ -789,6 +799,7 @@ static void ItemContextMenu(int uid, POINT pt) {
 // ---------------------------------------------------------------------------
 static void ToggleStreaming() {
     if (!g_streaming && !CameraDllLoaded()) {
+        LogE(L"Камера", L"Старт невозможен: рядом с WVC.exe нет WVCCam.dll — распакуйте WVC.zip целиком");
         MessageBoxW(g_main,
                     L"Не найден WVCCam.dll рядом с WVC.exe — распакуйте WVC.zip целиком.",
                     L"WVC", MB_ICONERROR);
@@ -796,6 +807,14 @@ static void ToggleStreaming() {
     }
     g_streaming = !g_streaming;
     g_paused = false;
+    {
+        Project lp = ProjSnapshot();
+        const Scene* sc = CurSceneC(lp);
+        LogI(L"Камера", g_streaming ? L"Старт трансляции: сцена «" + (sc ? sc->name : std::wstring()) + L"», камера " +
+                                          std::to_wstring(g_camW.load()) + L"×" + std::to_wstring(g_camH.load()) + L", " +
+                                          std::to_wstring(g_camFps.load()) + L" к/с" + (g_camOk ? L"" : L" (камера ещё не создана)")
+                                    : std::wstring(L"Стоп трансляции (камера показывает картинку паузы)"));
+    }
     if (g_streaming) {
         Project p = ProjSnapshot();
         for (const auto& sc : p.scenes)
@@ -812,6 +831,7 @@ static void TogglePause() {
         return;
     }
     g_paused = !g_paused;
+    LogI(L"Камера", g_paused ? L"Пауза (камера показывает картинку паузы)" : L"Продолжение трансляции после паузы");
     UiStatus();
 }
 
@@ -2113,6 +2133,7 @@ void SceneCommand(int cmd, int row) {
     case ID_S_ADD: {
         std::wstring name = UniqueSceneName(p, L"Сцена " + std::to_wstring(n + 1));
         if (!InputBox(g_main, L"Новая сцена", L"Название сцены:", &name)) return;
+        LogI(L"Сцены", L"Добавлена сцена «" + name + L"»");
         ProjEdit([&](Project& pp) {
             Scene sc;
             sc.name = UniqueSceneName(pp, name);
@@ -2125,6 +2146,7 @@ void SceneCommand(int cmd, int row) {
         if (row >= n) return;
         std::wstring name = p.scenes[static_cast<size_t>(row)].name;
         if (!InputBox(g_main, L"Переименовать сцену", L"Название сцены:", &name)) return;
+        LogI(L"Сцены", L"Сцена «" + p.scenes[static_cast<size_t>(row)].name + L"» переименована в «" + name + L"»");
         ProjEdit([&](Project& pp) {
             if (row < static_cast<int>(pp.scenes.size())) pp.scenes[static_cast<size_t>(row)].name = name;
         });
@@ -2149,6 +2171,7 @@ void SceneCommand(int cmd, int row) {
         if (MessageBoxW(g_main, (L"Удалить сцену «" + p.scenes[static_cast<size_t>(row)].name + L"» со всеми источниками?").c_str(),
                         L"WVC", MB_YESNO | MB_ICONQUESTION) != IDYES)
             return;
+        LogI(L"Сцены", L"Удалена сцена «" + p.scenes[static_cast<size_t>(row)].name + L"»");
         ProjEdit([&](Project& pp) {
             pp.scenes.erase(pp.scenes.begin() + row);
             const int m = static_cast<int>(pp.scenes.size());
@@ -2325,7 +2348,7 @@ void UiStatus() {
     }
     if (!g_note.empty() && GetTickCount64() < g_noteAt + 15000) s = g_note + L"   " + s;
     if (!g_hotkeyNote.empty()) s += L"  " + g_hotkeyNote;
-    if (s != g_statusText) {
+    if (s != g_statusText || LogNewErrors() != (std::max)(g_errShown, 0)) {
         g_statusText = s;
         InvalidateRect(g_main, &g_statusRect, FALSE);
     }
@@ -2647,6 +2670,24 @@ void PaintMain(HWND hwnd, HDC dc) {
     DeleteObject(sb);
     InflateRect(&st, -S(8), 0);
     SelectObject(dc, g_font);
+    // 0.17: new errors since the log was last opened
+    g_errBadge = RECT{0, 0, 0, 0};
+    g_errShown = LogNewErrors();
+    if (g_errShown > 0) {
+        const int n = g_errShown, n10 = n % 10, n100 = n % 100;
+        const wchar_t* word = (n10 == 1 && n100 != 11) ? L"ошибка" : (n10 >= 2 && n10 <= 4 && (n100 < 12 || n100 > 14)) ? L"ошибки" : L"ошибок";
+        const std::wstring b = L"⚠ " + std::to_wstring(n) + L" " + word + L" — журнал";
+        SIZE sz{};
+        GetTextExtentPoint32W(dc, b.c_str(), static_cast<int>(b.size()), &sz);
+        g_errBadge = RECT{st.right - sz.cx - S(12), st.top + S(3), st.right, st.bottom - S(3)};
+        HBRUSH eb = CreateSolidBrush(RGB(110, 32, 32));
+        FillRect(dc, &g_errBadge, eb);
+        DeleteObject(eb);
+        SetTextColor(dc, RGB(255, 220, 215));
+        SetBkMode(dc, TRANSPARENT);
+        DrawTextW(dc, b.c_str(), -1, &g_errBadge, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        st.right = g_errBadge.left - S(8);
+    }
     SetTextColor(dc, kDarkDim);
     DrawTextW(dc, g_statusText.c_str(), -1, &st, DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 }
@@ -3523,7 +3564,9 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_nid.hIcon = static_cast<HICON>(LoadImageW(g_hInst, MAKEINTRESOURCEW(4), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
                                                     GetSystemMetrics(SM_CYSMICON), 0));
         wcscpy(g_nid.szTip, L"WVC");
-        Shell_NotifyIconW(NIM_ADD, &g_nid);
+        if (!Shell_NotifyIconW(NIM_ADD, &g_nid))
+            LogWinErr(LV_WARN, L"Трей", L"Значок в трее не добавлен", GetLastError(),
+                      L"окно WVC всё равно работает; значок появится после перезапуска WVC");
         {
             HICON big = static_cast<HICON>(LoadImageW(g_hInst, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXICON),
                                                       GetSystemMetrics(SM_CYICON), 0));
@@ -3566,9 +3609,28 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_uiVisible = wp != 0;
         break;
     case WM_SETCURSOR:
+        if (reinterpret_cast<HWND>(wp) == hwnd && LOWORD(lp) == HTCLIENT && !IsRectEmpty(&g_errBadge)) {
+            POINT pt;
+            GetCursorPos(&pt);
+            ScreenToClient(hwnd, &pt);
+            if (PtInRect(&g_errBadge, pt)) {
+                SetCursor(LoadCursor(nullptr, IDC_HAND));
+                return TRUE;
+            }
+        }
         if (reinterpret_cast<HWND>(wp) == hwnd && DockMouse(hwnd, msg, wp, lp)) return TRUE;
         break;
     case WM_LBUTTONDOWN:
+        if (!IsRectEmpty(&g_errBadge)) {
+            const POINT pt{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
+            if (PtInRect(&g_errBadge, pt)) {
+                OpenLogWindow();
+                InvalidateRect(hwnd, &g_statusRect, FALSE);
+                return 0;
+            }
+        }
+        if (DockMouse(hwnd, msg, wp, lp)) return 0;
+        break;
     case WM_LBUTTONUP:
     case WM_LBUTTONDBLCLK:
     case WM_MOUSEMOVE:
@@ -3648,6 +3710,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         break;
     case WM_TIMER:
         if (wp == kTimerStatus) {
+            LogTick();
             UiStatus();
             AudioUiTick();
         } else if (wp == kTimerPreview) {
@@ -3663,10 +3726,36 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
         } else if (wp == kTimerFollow) {
             FollowTick();
+        } else if (wp == kTimerDevices) {
+            KillTimer(hwnd, kTimerDevices);
+            EnumWebcams();  // 0.17: logs cameras plugged in / out
         }
         return 0;
+    case WM_DEVICECHANGE:
+        if (wp == 0x0007 /* DBT_DEVNODES_CHANGED */ || wp == 0x8000 /* DBT_DEVICEARRIVAL */ || wp == 0x8004 /* DBT_DEVICEREMOVECOMPLETE */)
+            SetTimer(hwnd, kTimerDevices, 1500, nullptr);
+        return TRUE;
     case WM_HOTKEY:
-        if (wp >= 1 && wp <= HA_COUNT) OnHotkey(static_cast<int>(wp) - 1);
+        if (wp >= 1 && wp <= HA_COUNT) {
+            LogD(L"Горячие клавиши", std::wstring(L"Нажата ") + HotkeyName(g_hk[wp - 1]) + L" — " + kHotkeys[wp - 1].name);
+            OnHotkey(static_cast<int>(wp) - 1);
+        }
+        return 0;
+    case WM_WVC_PING: HangPong(); return 0;
+    case WM_WVC_CRASHNOTE:
+        if (MessageBoxW(hwnd, L"В прошлый раз WVC закрылась аварийно, подробности в журнале.\n\nОткрыть журнал?", L"WVC",
+                        MB_YESNO | MB_ICONWARNING) == IDYES)
+            OpenLogWindow();
+        return 0;
+    case WM_QUERYENDSESSION:
+        LogI(L"Программа", L"Windows завершает сеанс (выключение / перезагрузка / выход) — сохраняю настройки");
+        SaveProject();
+        return TRUE;
+    case WM_ENDSESSION:
+        if (wp) {
+            LogI(L"Программа", L"Сеанс Windows завершается — WVC закрывается вместе с ним");
+            CrashSessionEnd();
+        }
         return 0;
     case WM_PHONE_STATE:
         OnPhoneState();
@@ -3674,12 +3763,25 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_PHONE_FOUND:
     case WM_PHONE_USBLIST: return 0;  // the Properties window asks for these itself
-    case WM_DISPLAYCHANGE:
+    case WM_DISPLAYCHANGE: {
         g_resetCapture = true;
         g_lastSlow = 0;
+        const auto mons = Monitors();
+        std::wstring t = L"Изменились мониторы или разрешение (" + std::to_wstring(LOWORD(lp)) + L"×" +
+                         std::to_wstring(HIWORD(lp)) + L", " + std::to_wstring(wp) + L" бит), мониторов: " +
+                         std::to_wstring(mons.size()) + L" — пересоздаю захват экрана";
+        LogI(L"Экран", t);
         return 0;
+    }
     case WM_POWERBROADCAST:
-        if (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND) g_resetCapture = true;
+        if (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND) {
+            g_resetCapture = true;
+            static ULONGLONG lastResume = 0;
+            if (GetTickCount64() - lastResume > 5000) LogI(L"Программа", L"Компьютер вышел из сна — пересоздаю захват экрана");
+            lastResume = GetTickCount64();
+        } else if (wp == PBT_APMSUSPEND) {
+            LogI(L"Программа", L"Компьютер уходит в сон");
+        }
         return TRUE;
     case WM_WVC_SHOW:
         ShowMain();
@@ -3748,8 +3850,10 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case ID_MENU_UPDATES: CheckUpdates(true); return 0;
         case ID_MENU_README: {
             const std::wstring f = ExeDir() + L"\\README.txt";
-            if (reinterpret_cast<INT_PTR>(ShellExecuteW(hwnd, L"open", f.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
+            if (reinterpret_cast<INT_PTR>(ShellExecuteW(hwnd, L"open", f.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32) {
+                LogW(L"Интерфейс", L"README.txt рядом с WVC.exe не открылся — открываю страницу на GitHub");
                 ShellExecuteW(hwnd, L"open", L"https://github.com/Finn013/WVC", nullptr, nullptr, SW_SHOWNORMAL);
+            }
             return 0;
         }
         case ID_MENU_ABOUT: {
@@ -4004,6 +4108,7 @@ void RestartCamera() {
 int DoRegisterCamera(bool reg);  // ui_settings.cpp
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int nCmdShow) {
+    CrashInstall();  // 0.17: a crash anywhere from here on leaves a line in wvc.log and a dump
     if (cmdLine && wcsstr(cmdLine, L"--register")) return DoRegisterCamera(true);
     if (cmdLine && wcsstr(cmdLine, L"--unregister")) return DoRegisterCamera(false);
 
@@ -4017,19 +4122,40 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int nCmdShow) {
         }
     }
     g_hInst = hInst;
-    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
+    std::vector<std::wstring> startErrs;
+    {
+        const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        if (FAILED(hr)) startErrs.push_back(L"COM не инициализирован: " + HrMsg(hr));
+    }
+    {
+        const HRESULT hr = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
+        if (FAILED(hr))
+            startErrs.push_back(L"Media Foundation не запустился: " + HrMsg(hr) +
+                                L" — веб-камеры и видео работать не будут (в Windows N установите «Media Feature Pack»)");
+    }
     {
         WSADATA wd;
-        g_wsaOk = WSAStartup(MAKEWORD(2, 2), &wd) == 0;
+        const int rc = WSAStartup(MAKEWORD(2, 2), &wd);
+        g_wsaOk = rc == 0;
+        if (rc) startErrs.push_back(L"Сеть (WinSock) не запустилась: " + WinErrMsg(static_cast<DWORD>(rc)) + L" — телефон по Wi-Fi не подключится");
     }
     INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_STANDARD_CLASSES | ICC_TAB_CLASSES | ICC_HOTKEY_CLASS | ICC_UPDOWN_CLASS |
                                               ICC_BAR_CLASSES | ICC_LISTVIEW_CLASSES};
     InitCommonControlsEx(&icc);
 
     // settings: load, migrate older versions (a copy of the old file is kept next to it)
+    const bool iniLoaded = g_ini.Load(IniPath());
+    const DWORD iniErr = iniLoaded ? 0 : GetLastError();
+    LogLoadSettings();
+    LogI(L"Программа", L"WVC " WVC_VERSION L" запущен: " + ExePath() + L" (pid " + std::to_wstring(GetCurrentProcessId()) + L")");
     {
-        g_ini.Load(IniPath());
+        DWORD build = 0;
+        AudioProcessLoopbackOk(&build);
+        LogI(L"Программа", L"Windows сборка " + std::to_wstring(build) + L", мониторов " + std::to_wstring(Monitors().size()) +
+                               L", журнал: " + LogFilePath() + (g_logVerbose ? L", подробный журнал включён" : L""));
+    }
+    const std::wstring crashNotice = CrashStartupCheck();  // 0.17: did the last run crash / end from outside
+    {
         Project p;
         std::wstring note;
         LoadProjectFromIni(g_ini, &p, &note);
@@ -4045,8 +4171,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int nCmdShow) {
         ++g_projVer;
         SaveProject();
     }
-    LogMsg(L"WVC " WVC_VERSION L" запущен: " + ExePath());
-    for (const auto& n : startNotes) LogMsg(n);
+    for (const auto& n : startNotes) LogI(L"Программа", n);
+    for (const auto& e : startErrs) LogE(L"Программа", e);
+    if (!iniLoaded) {
+        if (iniErr == ERROR_FILE_NOT_FOUND || iniErr == ERROR_PATH_NOT_FOUND)
+            LogI(L"Настройки", L"Файла настроек ещё нет — начинаю с настроек по умолчанию: " + IniPath());
+        else
+            LogWinErr(LV_ERR, L"Настройки", L"Не удалось прочитать " + IniPath(), iniErr,
+                      L"настройки по умолчанию; проверьте права на папку %APPDATA%\\WVC");
+    }
     DocksLoad();
     LoadHotkeys();
     AudioLoadIni();  // 0.16: «Звук в Zoom» — starts by itself when it was on
@@ -4054,8 +4187,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int nCmdShow) {
         LogMsg(L"Звук в Zoom: включён с прошлого раза, программа " + (g_auUi.exe.empty() ? std::wstring(L"(не выбрана)") : g_auUi.exe));
         AudioSetConfig(g_auUi);
     }
-    if (!LoadCameraDll()) LogErr(L"Не загрузился WVCCam.dll рядом с WVC.exe");
+    if (!LoadCameraDll())
+        LogE(L"Камера", L"Не загрузился WVCCam.dll рядом с WVC.exe — распакуйте WVC.zip целиком (антивирус мог удалить файл)");
     RenderStart();  // the camera exists while WVC runs; Start / Stop only switch the picture
+    EnumWebcams();  // 0.17: the list of cameras goes to the log once
 
     {
         const int sdpi = static_cast<int>(GetDpiForSystem());
@@ -4152,7 +4287,16 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int nCmdShow) {
     }
     HWND hwnd = CreateWindowExW(WS_EX_CONTROLPARENT, L"WVCMain", L"WVC " WVC_VERSION L" — виртуальная камера",
                                 WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, wx, wy, ww, wh, nullptr, bar, hInst, nullptr);
-    if (!hwnd) return 1;
+    if (!hwnd) {
+        LogWinErr(LV_ERR, L"Интерфейс", L"Главное окно не создано", GetLastError());
+        CrashSessionEnd();
+        return 1;
+    }
+    HangWatchStart(hwnd);  // 0.17: «окно не отвечает 5 с» in the log
+    if (!crashNotice.empty()) {
+        SetNote(crashNotice);
+        PostMessageW(hwnd, WM_WVC_CRASHNOTE, 0, 0);
+    }
     UiRefresh();
     const bool tray = cmdLine && wcsstr(cmdLine, L"--tray");
     if (!tray) {
@@ -4220,15 +4364,16 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int nCmdShow) {
     }).detach();
     const bool clean = WaitForMultipleObjects(3, st->ev, TRUE, 2500) == WAIT_OBJECT_0;
     if (g_frameFont) DeleteObject(g_frameFont);
+    CrashSessionEnd();
     if (clean) {
-        LogMsg(L"WVC закрыт (чистый выход)");
+        LogI(L"Программа", L"WVC закрыт (чистый выход)");
     } else {
         std::wstring left;
         if (!st->render) left += L" камера/рендер;";
         if (!st->inputs) left += L" источники (захват, веб-камера, телефон, видео);";
         if (!st->adb) left += L" adb;";
         if (!st->audio) left += L" звук в Zoom;";
-        LogErr(L"WVC закрыт принудительно: за 2,5 с не остановились:" + left);
+        LogE(L"Программа", L"WVC закрыт принудительно: за 2,5 с не остановились:" + left);
     }
     // MFShutdown / WSACleanup / CoUninitialize are skipped on purpose: the process ends right now anyway, and they
     // are where a stuck capture or webcam thread could keep it alive

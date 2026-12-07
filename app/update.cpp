@@ -37,12 +37,18 @@ bool HttpGet(const wchar_t* host, const wchar_t* path, std::string* body, std::w
                 if (body->size() > 4 * 1024 * 1024) break;
             }
             if (code == 200) ok = true;
-            else *err = L"GitHub ответил кодом " + std::to_wstring(code);
+            else
+                *err = L"GitHub ответил кодом " + std::to_wstring(code) +
+                       (code == 403 || code == 429 ? L" (лимит запросов GitHub — попробуйте через час)" : code == 404 ? L" (сборки latest нет)" : L"");
         } else {
-            *err = L"Нет связи с GitHub (ошибка " + std::to_wstring(GetLastError()) + L")";
+            const DWORD e = GetLastError();
+            *err = L"Нет связи с GitHub (" + WinErrMsg(e) + L")" +
+                   (e == ERROR_WINHTTP_TIMEOUT || e == ERROR_WINHTTP_NAME_NOT_RESOLVED || e == ERROR_WINHTTP_CANNOT_CONNECT
+                        ? L" — проверьте интернет, прокси или брандмауэр"
+                        : e == ERROR_WINHTTP_SECURE_FAILURE ? L" — ошибка HTTPS: проверьте дату и время на компьютере" : L"");
         }
     } else {
-        *err = L"Не удалось открыть соединение (ошибка " + std::to_wstring(GetLastError()) + L")";
+        *err = L"Не удалось открыть соединение (" + WinErrMsg(GetLastError()) + L")";
     }
     if (r) WinHttpCloseHandle(r);
     if (c) WinHttpCloseHandle(c);
@@ -106,8 +112,8 @@ void CheckUpdates(bool manual) {
                 r->err = L"В описании сборки нет номера версии";
             }
         }
-        if (r->ok) LogMsg(L"Проверка обновлений: на GitHub версия " + r->version + (r->newer ? L" (новее)" : L""));
-        else LogErr(L"Проверка обновлений: " + r->err);
+        if (r->ok) LogI(L"Обновление", L"Проверка обновлений: на GitHub версия " + r->version + (r->newer ? L" (новее)" : L" (у вас последняя)"));
+        else LogAt(manual ? LV_ERR : LV_WARN, L"Обновление", L"Проверка обновлений не удалась: " + r->err);
         if (!notify || !PostMessageW(notify, WM_UPDATE_RESULT, 0, reinterpret_cast<LPARAM>(r))) delete r;
     }).detach();
 }

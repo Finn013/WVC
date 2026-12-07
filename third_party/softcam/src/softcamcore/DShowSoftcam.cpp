@@ -1,4 +1,5 @@
 #include "DShowSoftcam.h"
+#include "WvcLog.h"
 
 #include <cstring>
 #include <string>
@@ -315,6 +316,37 @@ Softcam::Softcam(LPUNKNOWN lpunk, const GUID& clsid, HRESULT *phr) :
     // constructor which registers the instance to this Softcam instance by calling
     // CSource::AddPin().
     (void)new SoftcamStream(phr, this, L"WVC Camera Stream");
+    const VideoFormat d = m_formats.front();
+    wvcLog(WL_INFO, L"Приложение открыло «WVC Camera» (DLL 0.17), формат по умолчанию %dx%d, %.0f к/с", d.width, d.height,
+           d.framerate);
+}
+
+// WVC 0.17: log only when the state of WVC's shared block changes
+void Softcam::noteBlockState(int state, unsigned long err)
+{
+    if (state == m_fb_state && (state != 4 || err == m_fb_err)) return;
+    const int was = m_fb_state;
+    m_fb_state = state;
+    m_fb_err = err;
+    switch (state)
+    {
+    case 2:
+        wvcLog(WL_INFO, L"WVC не запущен (блока памяти камеры нет) — показываю заставку «WVC не запущен»");
+        break;
+    case 3:
+        wvcLog(WL_INFO, L"Камера WVC неактивна (WVC закрывается или перезапускает камеру) — показываю заставку");
+        break;
+    case 4:
+        if (err == ERROR_ACCESS_DENIED)
+            wvcLog(WL_ERR, L"Нет доступа к памяти камеры WVC (ошибка 5): это приложение и WVC запущены с разными правами "
+                           L"(одно от администратора) или приложение в песочнице — запустите их одинаково");
+        else
+            wvcLog(WL_ERR, L"Не удалось открыть блок памяти камеры WVC (ошибка Windows %lu) — показываю заставку", err);
+        break;
+    default:
+        break;
+    }
+    (void)was;
 }
 
 
@@ -366,6 +398,7 @@ Softcam::SetFormat(AM_MEDIA_TYPE *mt)
     if (!acceptableType(mt, &f))
     {
         LOG("-> VFW_E_INVALIDMEDIATYPE\n");
+        wvcLog(WL_WARN, L"Приложение попросило неподдерживаемый формат (нужен RGB24 32…4096 px) — отказано");
         return VFW_E_INVALIDMEDIATYPE;
     }
     if (f.framerate <= 0.0f)
@@ -377,6 +410,8 @@ Softcam::SetFormat(AM_MEDIA_TYPE *mt)
         m_has_set = true;
         m_set = f;
     }
+    wvcLog(WL_INFO, L"Приложение выбрало формат %dx%d, %.0f к/с (IAMStreamConfig::SetFormat)", f.width, f.height,
+           f.framerate);
     if (auto s = stream())
     {
         s->reconnectFor(f);
@@ -495,13 +530,24 @@ FrameBuffer* Softcam::getFrameBuffer()
         }
         m_last_open_try = now;
         auto fb = FrameBuffer::open();
+        const unsigned long openErr = g_lastShmemError;
         if (fb && fb.active())
         {
             m_frame_buffer = fb;
+            m_fb_state = 1;
+            wvcLog(WL_INFO, L"Подключилась к WVC: кадр WVC %dx%d, %.0f к/с, поколение камеры %u", fb.width(), fb.height(),
+                   fb.framerate(), (unsigned)fb.generation());
         }
         else
         {
+            const bool exists = (bool)fb;
             fb.release();
+            if (exists)
+                noteBlockState(3);
+            else if (openErr == ERROR_FILE_NOT_FOUND || openErr == 0)
+                noteBlockState(2);
+            else
+                noteBlockState(4, openErr);
         }
     }
     if (m_frame_buffer)
@@ -572,6 +618,7 @@ void SoftcamStream::buildPlaceholder(int m_width, int m_height)
     m_placeholder_ready = true;
     if (!m_screenshot)
     {
+        wvcLog(WL_WARN, L"Нет памяти под заставку %dx%d — отдаю чёрный кадр", m_width, m_height);
         m_ph_w = m_ph_h = 0;
         return;
     }
@@ -591,6 +638,8 @@ void SoftcamStream::buildPlaceholder(int m_width, int m_height)
     if (screen) ReleaseDC(nullptr, screen);
     if (!bmp || !bits)
     {
+        wvcLog(WL_WARN, L"Заставка %dx%d не нарисована (GDI: ошибка %lu) — отдаю чёрный кадр", m_width, m_height,
+               (unsigned long)GetLastError());
         if (bmp) DeleteObject(bmp);
         if (dc) DeleteDC(dc);
         return;
@@ -605,6 +654,11 @@ void SoftcamStream::buildPlaceholder(int m_width, int m_height)
     if (!path.empty())
     {
         HBITMAP pic = (HBITMAP)LoadImageW(nullptr, path.c_str(), IMAGE_BITMAP, 0, 0, LR_LOADFROMFILE | LR_CREATEDIBSECTION);
+        if (!pic)
+        {
+            wvcLog(WL_WARN, L"Не открылась картинка-заставка «%ls» (ошибка Windows %lu) — рисую стандартную",
+                   path.c_str(), (unsigned long)GetLastError());
+        }
         if (pic)
         {
             BITMAP bm{};
@@ -700,9 +754,20 @@ HRESULT SoftcamStream::FillBuffer(IMediaSample *pms)
     Layout L{};
     const bool have_layout = layoutOf(&m_mt, &L);
     BYTE *pData = nullptr;
-    if (FAILED(pms->GetPointer(&pData)))
+    const HRESULT hrPtr = pms->GetPointer(&pData);
+    if (FAILED(hrPtr))
     {
         pData = nullptr;
+        if (!m_warned_ptr)
+        {
+            m_warned_ptr = true;
+            wvcLog(WL_WARN, L"Приложение дало кадр без буфера (GetPointer 0x%08lX) — пропускаю", (unsigned long)hrPtr);
+        }
+    }
+    if (!have_layout && !m_warned_layout)
+    {
+        m_warned_layout = true;
+        wvcLog(WL_WARN, L"Согласованный формат не распознан — отдаю пустые кадры (переключите камеру в приложении)");
     }
     const long lDataLen = pms->GetSize();
     long written = 0;
@@ -710,6 +775,12 @@ HRESULT SoftcamStream::FillBuffer(IMediaSample *pms)
     {
         uint8_t* target = pData;
         const bool use_scratch = (std::size_t)lDataLen < L.size;
+        if (use_scratch && !m_warned_small)
+        {
+            m_warned_small = true;
+            wvcLog(WL_WARN, L"Буфер приложения меньше кадра (%ld < %lu байт) — записываю, сколько помещается", lDataLen,
+                   (unsigned long)L.size);
+        }
         if (use_scratch)
         {
             m_scratch.resize(L.size);
@@ -723,25 +794,57 @@ HRESULT SoftcamStream::FillBuffer(IMediaSample *pms)
             const uint32_t gen = fb->generation();
             if (gen != m_generation || fb->frameCounter() < m_frame_counter)
             {
+                if (m_generation && gen != m_generation)
+                {
+                    wvcLog(WL_INFO, L"WVC перезапустил камеру (поколение %u → %u), кадр %dx%d", (unsigned)m_generation,
+                           (unsigned)gen, fb->width(), fb->height());
+                }
                 m_generation = gen;
                 m_frame_counter = 0;
             }
+            const uint64_t before = m_frame_counter;
             bool active = fb->waitForNewFrame(m_frame_counter);
             if (active)
             {
                 fb->transferToDIBRect(target, L.stride, L.rows, L.rx, L.ry, L.rw, L.rh, &m_frame_counter);
                 sent = true;
+                ++m_cnt_wvc;
+                // WVC is running but sends no new pictures (hung, or its render thread stopped)
+                const unsigned long long now = GetTickCount64();
+                if (m_frame_counter == before && before != 0)
+                {
+                    ++m_cnt_repeat;
+                    if (!m_stall_from) m_stall_from = now;
+                    if (!m_stall_logged && now - m_stall_from > 3000)
+                    {
+                        m_stall_logged = true;
+                        wvcLog(WL_WARN, L"WVC не присылает новые кадры уже 3 с (камера WVC активна) — повторяю последний");
+                    }
+                }
+                else
+                {
+                    if (m_stall_logged)
+                    {
+                        wvcLog(WL_INFO, L"Кадры от WVC снова идут (пауза %.1f с)", (now - m_stall_from) / 1000.0);
+                    }
+                    m_stall_from = 0;
+                    m_stall_logged = false;
+                }
             }
             else
             {
                 // WVC closed or restarted its camera: let the block go and show the placeholder until it is back
                 getParent()->releaseFrameBuffer();
+                getParent()->noteBlockState(3);
                 m_frame_counter = 0;
                 m_generation = 0;
+                m_stall_from = 0;
+                m_stall_logged = false;
             }
         }
         if (!sent)
         {
+            ++m_cnt_placeholder;
             if (!m_placeholder_ready || m_ph_w != L.rw || m_ph_h != L.rh)
             {
                 buildPlaceholder(L.rw, L.rh);
@@ -886,9 +989,19 @@ HRESULT SoftcamStream::SetMediaType(const CMediaType *pmt)
         {
             float fps = f.framerate > 0.0f ? f.framerate : getParent()->preferredFormat().framerate;
             fps = (std::min)((std::max)(fps, 1.0f), 120.0f);
-            CAutoLock lock(&m_critsec);
-            m_interval_time_msec = (long)std::round(1000.0f / fps);
+            {
+                CAutoLock lock(&m_critsec);
+                m_interval_time_msec = (long)std::round(1000.0f / fps);
+            }
+            int vw = 0, vh = 0;
+            acceptableType(pmt, nullptr, &vw, &vh);
+            wvcLog(WL_INFO, L"Формат согласован: %dx%d RGB24, %.2f к/с%ls", f.width, f.height, fps,
+                   (vw != f.width || vh != f.height) ? L" (видимая часть меньше буфера)" : L"");
         }
+    }
+    else
+    {
+        wvcLog(WL_WARN, L"Формат не принят (SetMediaType 0x%08lX)", (unsigned long)hr);
     }
     return hr;
 }
@@ -915,7 +1028,15 @@ void SoftcamStream::reconnectFor(const VideoFormat& f)
     fillMediaType(&cm, f.width, f.height, f.framerate);
     if (GetConnected() && GetConnected()->QueryAccept(&cm) == S_OK)
     {
-        (void)m_pFilter->ReconnectPin(this, &cm);
+        const HRESULT hr = m_pFilter->ReconnectPin(this, &cm);
+        if (FAILED(hr))
+            wvcLog(WL_WARN, L"Переподключение на %dx%d не удалось (0x%08lX) — остаётся прежний размер", f.width, f.height,
+                   (unsigned long)hr);
+    }
+    else
+    {
+        wvcLog(WL_WARN, L"Приложение не принимает размер %dx%d на ходу — новый размер будет после переоткрытия камеры",
+               f.width, f.height);
     }
 }
 
@@ -966,7 +1087,12 @@ HRESULT SoftcamStream::DecideBufferSize(IMemAllocator *pAlloc,
     if (FAILED(hr))
     {
         LOG("-> (FAILED)\n");
+        wvcLog(WL_ERR, L"Приложение не выделило буферы кадров (%ld байт): 0x%08lX", pProperties->cbBuffer, (unsigned long)hr);
         return hr;
+    }
+    if (actual.cbBuffer < size)
+    {
+        wvcLog(WL_WARN, L"Буферы приложения меньше кадра (%ld < %ld байт) — кадр будет обрезан", actual.cbBuffer, size);
     }
     // a smaller buffer than asked is not an error any more: FillBuffer writes as much as fits
     LOG("-> NOERROR\n");
@@ -996,6 +1122,11 @@ HRESULT SoftcamStream::OnThreadCreate()
     }
     framerate = (std::min)((std::max)(framerate, 1.0f), 120.0f);
     m_interval_time_msec = (long)std::round(1000.0f / framerate);
+    m_cnt_wvc = m_cnt_placeholder = m_cnt_repeat = 0;
+    m_warned_small = m_warned_ptr = m_warned_layout = false;
+    m_stall_from = 0;
+    m_stall_logged = false;
+    wvcLog(WL_INFO, L"Приложение запустило показ камеры: %dx%d, %.0f к/с", f.width, f.height, framerate);
 
     LOG("-> NOERROR\n");
     return NOERROR;
@@ -1007,6 +1138,9 @@ HRESULT SoftcamStream::OnThreadDestroy()
     getParent()->releaseFrameBuffer();
     m_frame_counter = 0;
     m_generation = 0;
+    wvcLog(WL_INFO, L"Приложение остановило показ камеры: кадров от WVC %llu (из них повторов %llu), кадров заставки %llu",
+           m_cnt_wvc, m_cnt_repeat, m_cnt_placeholder);
+    wvcLogFlush();
     return NOERROR;
 }
 
