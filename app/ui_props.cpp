@@ -129,8 +129,13 @@ void FillMonitors() {
     SendMessageW(c, CB_SETCURSEL, sel, 0);
 }
 
-void FillCams() {
-    g_ps->cams = EnumWebcams();
+// 0.18.2: from the cached list (the UI thread never waits for Windows' camera service); a fresh list is asked on a
+// worker thread and comes back as WM_WVC_CAMLIST
+void FillCams(bool refresh = true) {
+    bool known = false;
+    g_ps->cams = CamListCached(&known);
+    if (!known) g_ps->cams = EnumWebcams();
+    if (refresh) CamListRefreshAsync(g_ps->dlg, WM_WVC_CAMLIST);
     HWND c = P(P_CAM);
     SendMessageW(c, CB_RESETCONTENT, 0, 0);
     int sel = -1;
@@ -436,17 +441,20 @@ void FillCamModes(bool force) {
     const std::wstring& link = g_ps->edit.camLink;
     std::vector<CamMode> modes = CamModesFor(link);
     const CamCtlCfg cfg = CamCtlGet(link);
-    const std::wstring k = link + L"|" + std::to_wstring(modes.size()) + L"|" + cfg.mode;
+    int nBad = 0;
+    for (const auto& m : modes) nBad += m.bad ? 1 : 0;
+    const std::wstring k = link + L"|" + std::to_wstring(modes.size()) + L"|" + std::to_wstring(nBad) + L"|" + cfg.mode;
     if (!force && k == g_ps->modesKey) return;
     g_ps->modesKey = k;
     g_ps->modes = modes;
     HWND c = P(P_CC_MODE);
     g_ps->syncing = true;
     SendMessageW(c, CB_RESETCONTENT, 0, 0);
-    SendMessageW(c, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Авто (подходящая частота кадров)"));
+    SendMessageW(c, CB_SETDROPPEDWIDTH, S(470), 0);  // 0.18.2: the longer names stay readable
+    SendMessageW(c, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Авто (рекомендуется: MJPG, частота кадров вывода)"));
     int sel = 0;
     for (size_t i = 0; i < modes.size(); ++i) {
-        SendMessageW(c, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(modes[i].Label().c_str()));
+        SendMessageW(c, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(modes[i].UiLabel().c_str()));
         if (!cfg.mode.empty() && modes[i].Key() == cfg.mode) sel = static_cast<int>(i) + 1;
     }
     if (!cfg.mode.empty() && sel == 0) {  // remembered, but the list is not known yet
@@ -482,7 +490,10 @@ void UpdateLive() {
             t = L"Камера сейчас выключена.";
         } else {
             wchar_t b[200];
-            swprintf(b, 200, L"Сейчас: %ls · получено %.1f к/с", st.info.empty() ? L"—" : st.info.c_str(), st.fpsX10 / 10.0);
+            if (st.measuring)  // 0.18.2: not 0.0 before the first second is counted
+                swprintf(b, 200, L"Сейчас: %ls · получено: измеряю…", st.info.empty() ? L"—" : st.info.c_str());
+            else
+                swprintf(b, 200, L"Сейчас: %ls · получено %.1f к/с", st.info.empty() ? L"—" : st.info.c_str(), st.fpsX10 / 10.0);
             t = b;
             if (g_streaming) t += L" · вывод " + std::to_wstring(g_fpsX10.load() / 10) + L" к/с";
         }
@@ -951,6 +962,19 @@ LRESULT CALLBACK PropsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         if (wp == kTimerProps) UpdateLive();
         return 0;
+    case WM_WVC_CAMLIST:  // 0.18.2: the camera list asked on a worker thread is in
+        if (g_ps && g_ps->edit.type == IT_WEBCAM && P(P_CAM) && !SendMessageW(P(P_CAM), CB_GETDROPPEDSTATE, 0, 0)) {
+            bool known = false;
+            const auto cams = CamListCached(&known);
+            bool same = known && cams.size() == g_ps->cams.size();
+            for (size_t i = 0; same && i < cams.size(); ++i) same = cams[i].link == g_ps->cams[i].link && cams[i].name == g_ps->cams[i].name;
+            if (known && !same) {
+                g_ps->syncing = true;
+                FillCams(false);
+                g_ps->syncing = false;
+            }
+        }
+        return 0;
     case WM_PHONE_FOUND:
         if (g_ps) {
             g_ps->phoneNote = wp ? L"Найдено телефонов: " + std::to_wstring(wp) + L". Выберите в списке."
@@ -1262,7 +1286,11 @@ void AddSourceOfType(int type) {
         if (!SelectRegion(g_hInst, &region)) region = PrimaryMonitorRect();
     }
     std::vector<CamDevice> cams;
-    if (type == IT_WEBCAM) cams = EnumWebcams();
+    if (type == IT_WEBCAM) {  // 0.18.2: the cached list when there is one
+        bool known = false;
+        cams = CamListCached(&known);
+        if (!known) cams = EnumWebcams();
+    }
     std::vector<MonitorItem> mons;
     if (type == IT_MONITOR) mons = Monitors();
     int uid = 0;

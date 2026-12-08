@@ -5,8 +5,9 @@
 //   (dbghelp.dll, loaded at start) in <log folder>\dumps, and last-crash.txt so the next start says so.
 // - wvc.running: written at start, removed on every exit WVC knows about; still there at the next start = the
 //   process was ended from outside (Task Manager, power cut, Windows shutting down) without a crash record.
-// - UI watchdog: a thread posts WM_WVC_PING every second; no answer for 5 s = «окно не отвечает» in the log
-//   (and one dump of the hang per session when it lasts 15 s).
+// - UI watchdog: a thread posts WM_WVC_PING every second; no answer for 5 s = «окно не отвечает» in the log with the
+//   UI thread's call stack; at 15 s the stack again and one dump of the hang per session, written by a separate
+//   WVC.exe process (0.18.2: the in-process dump could deadlock and leave a 0-byte file).
 // The crash path uses no locks of the log and no heap where it can be avoided (stack buffers, WriteFile).
 #include "common.h"
 
@@ -81,19 +82,15 @@ const wchar_t* CodeName(DWORD c) {
     }
 }
 
-// call stack as module+offset (x64 unwind of the faulting context)
-void StackText(const CONTEXT* ctxIn, wchar_t* out, size_t outN) {
-    out[0] = 0;
+// call stack: x64 unwind of a context (the faulting one, or a suspended thread's); only return addresses are collected
+// here — module names are looked up afterwards (GetModuleHandleEx takes the loader lock a suspended thread may hold)
+int WalkStack(const CONTEXT* ctxIn, DWORD64* pcs, int maxN) {
+    int got = 0;
 #if defined(_M_X64) || defined(__x86_64__)
-    if (!ctxIn) return;
+    if (!ctxIn) return 0;
     CONTEXT ctx = *ctxIn;
-    size_t used = 0;
-    for (int i = 0; i < 16 && ctx.Rip; ++i) {
-        wchar_t m[200];
-        ModuleOf(reinterpret_cast<void*>(ctx.Rip), m, 200);
-        const int n = swprintf(out + used, outN - used, i ? L" ← %ls" : L"%ls", m);
-        if (n <= 0) break;
-        used += static_cast<size_t>(n);
+    for (int i = 0; i < maxN && ctx.Rip; ++i) {
+        pcs[got++] = ctx.Rip;
         DWORD64 base = 0;
         PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(ctx.Rip, &base, nullptr);
         MEMORY_BASIC_INFORMATION mbi{};
@@ -111,8 +108,28 @@ void StackText(const CONTEXT* ctxIn, wchar_t* out, size_t outN) {
     }
 #else
     (void)ctxIn;
-    (void)outN;
+    (void)pcs;
+    (void)maxN;
 #endif
+    return got;
+}
+
+void StackFormat(const DWORD64* pcs, int n, wchar_t* out, size_t outN) {
+    out[0] = 0;
+    size_t used = 0;
+    for (int i = 0; i < n; ++i) {
+        wchar_t m[200];
+        ModuleOf(reinterpret_cast<void*>(pcs[i]), m, 200);
+        const int k = swprintf(out + used, outN - used, i ? L" ← %ls" : L"%ls", m);
+        if (k <= 0) break;
+        used += static_cast<size_t>(k);
+    }
+}
+
+void StackText(const CONTEXT* ctxIn, wchar_t* out, size_t outN) {
+    DWORD64 pcs[16];
+    const int n = WalkStack(ctxIn, pcs, 16);
+    StackFormat(pcs, n, out, outN);
 }
 
 struct DumpJob {
@@ -372,9 +389,149 @@ void HangExpect(bool on) {
 // 0.18.1: a UAC prompt / camera reinstall is going on or ended < 5 s ago (the secure desktop breaks GDI capture)
 bool BusyWithUac() { return g_expectBusy > 0 || GetTickCount64() - g_expectEnd < 5000; }
 
+// --- 0.18.2: hang diagnostics ---
+// The 0.18.1 hang dump was written by MiniDumpWriteDump on the watchdog thread of the hung process itself: it
+// suspends every other thread, and one of them holding the heap / loader lock deadlocks it (the file stays 0 bytes).
+// Now a second WVC.exe («--hangdump <pid> <file>») writes it from outside — the way Microsoft recommends; only when
+// that process cannot start, a separate thread here tries (with a time limit), and the result is checked.
+namespace {
+HANDLE g_uiThread = nullptr;
+DWORD g_uiTid = 0;
+
+// the log line without waiting for the log lock (the hung UI thread might hold it)
+void HangLog(int lv, const std::wstring& m) {
+    if (LogTryAt(lv, L"Интерфейс", m, 300)) return;
+    const wchar_t* tag = lv == LV_ERR ? L"ОШИБКА  " : lv == LV_WARN ? L"ПРЕДУПР " : L"ИНФО    ";
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    static wchar_t line[2600];
+    swprintf(line, 2600, L"%04u-%02u-%02u %02u:%02u:%02u.%03u %ls[Интерфейс] %ls", st.wYear, st.wMonth, st.wDay, st.wHour,
+             st.wMinute, st.wSecond, st.wMilliseconds, tag, m.c_str());
+    RawAppend(g_logFile, line);
+}
+
+// where the UI thread is now: suspend it, read its registers, unwind, resume — names are looked up after the resume
+std::wstring UiThreadStack() {
+    if (!g_uiThread) return L"";
+    DWORD64 pcs[32];
+    int n = 0;
+    if (SuspendThread(g_uiThread) == static_cast<DWORD>(-1)) return L"(поток не остановить: ошибка " + std::to_wstring(GetLastError()) + L")";
+    CONTEXT ctx{};
+    ctx.ContextFlags = CONTEXT_FULL;
+    const BOOL got = GetThreadContext(g_uiThread, &ctx);
+    if (got) n = WalkStack(&ctx, pcs, 32);
+    ResumeThread(g_uiThread);
+    if (!got) return L"(регистры потока не прочитаны: ошибка " + std::to_wstring(GetLastError()) + L")";
+    static wchar_t text[6000];
+    StackFormat(pcs, n, text, 6000);
+    return text[0] ? std::wstring(text) : std::wstring(L"—");
+}
+
+long long FileBytes(const wchar_t* p) {
+    WIN32_FILE_ATTRIBUTE_DATA fa{};
+    if (!GetFileAttributesExW(p, GetFileExInfoStandard, &fa)) return -1;
+    return (static_cast<long long>(fa.nFileSizeHigh) << 32) | fa.nFileSizeLow;
+}
+
+const MINIDUMP_TYPE kHangDumpType =
+    static_cast<MINIDUMP_TYPE>(MiniDumpNormal | MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules |
+                               MiniDumpWithIndirectlyReferencedMemory | MiniDumpWithHandleData | MiniDumpWithProcessThreadData);
+
+// the dump of the hung process, written by a helper WVC.exe; returns true when a non-empty file is there
+bool HangDump(const wchar_t* path, std::wstring* how) {
+    CreateDirectoryW(g_dumpDir, nullptr);
+    wchar_t exe[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring cmd = L"\"" + std::wstring(exe) + L"\" --hangdump " + std::to_wstring(GetCurrentProcessId()) + L" \"" + path + L"\"";
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessW(exe, &cmd[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        const DWORD w = WaitForSingleObject(pi.hProcess, 90000);
+        DWORD code = 0;
+        GetExitCodeProcess(pi.hProcess, &code);
+        if (w == WAIT_TIMEOUT) TerminateProcess(pi.hProcess, 1);
+        CloseHandle(pi.hProcess);
+        const long long sz = FileBytes(path);
+        if (w == WAIT_OBJECT_0 && code == 0 && sz > 0) {
+            *how = L"отдельным процессом, " + std::to_wstring(sz / 1024) + L" КБ";
+            return true;
+        }
+        *how = w == WAIT_TIMEOUT ? L"процесс записи дампа не уложился в 90 с"
+                                 : L"процесс записи дампа вернул ошибку " + std::to_wstring(code) + L" (" +
+                                       WinErrMsg(code) + L"), файл " + std::to_wstring(sz < 0 ? 0 : sz) + L" Б";
+        DeleteFileW(path);
+    } else {
+        *how = L"процесс записи дампа не запустился (" + WinErrMsg(GetLastError()) + L")";
+    }
+    // fallback: in this process, on a thread of its own, with a time limit
+    static DumpJob job;
+    job.ep = nullptr;
+    job.tid = 0;
+    job.ok = FALSE;
+    job.err = 0;
+    wcsncpy(job.path, path, MAX_PATH + 63);
+    HANDLE t = CreateThread(nullptr, 256 * 1024, DumpThread, &job, 0, nullptr);
+    if (!t) {
+        *how += L"; поток записи не создан (" + WinErrMsg(GetLastError()) + L")";
+        return false;
+    }
+    const DWORD w = WaitForSingleObject(t, 30000);
+    CloseHandle(t);
+    const long long sz = FileBytes(path);
+    if (w == WAIT_OBJECT_0 && job.ok && sz > 0) {
+        *how += L"; записан в самом WVC, " + std::to_wstring(sz / 1024) + L" КБ";
+        return true;
+    }
+    *how += w == WAIT_TIMEOUT ? L"; запись в самом WVC зависла (30 с)"
+                              : L"; запись в самом WVC: " + WinErrMsg(job.err) + L", файл " + std::to_wstring(sz < 0 ? 0 : sz) + L" Б";
+    if (w != WAIT_TIMEOUT && sz <= 0) DeleteFileW(path);
+    return false;
+}
+}  // namespace
+
+// «WVC.exe --hangdump <pid> "<file>"»: runs in a separate process, writes the dump of the hung WVC and exits
+int HangDumpMain(const wchar_t* args) {
+    if (!g_writeDump) return ERROR_PROC_NOT_FOUND;
+    while (*args == L' ') ++args;
+    wchar_t* end = nullptr;
+    const DWORD pid = static_cast<DWORD>(wcstoul(args, &end, 10));
+    if (!pid || !end) return ERROR_INVALID_PARAMETER;
+    std::wstring path = end;
+    while (!path.empty() && (path.front() == L' ' || path.front() == L'"')) path.erase(path.begin());
+    while (!path.empty() && (path.back() == L' ' || path.back() == L'"')) path.pop_back();
+    if (path.empty()) return ERROR_INVALID_PARAMETER;
+    HANDLE proc = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_DUP_HANDLE, FALSE, pid);
+    if (!proc) return GetLastError() ? GetLastError() : 1;
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) {
+        const DWORD e = GetLastError();
+        CloseHandle(proc);
+        return e ? e : 1;
+    }
+    const BOOL ok = g_writeDump(proc, pid, f, kHangDumpType, nullptr, nullptr, nullptr);
+    DWORD e = ok ? 0 : GetLastError();
+    if (ok) {
+        LARGE_INTEGER sz{};
+        if (!GetFileSizeEx(f, &sz) || sz.QuadPart == 0) e = ERROR_WRITE_FAULT;
+    }
+    if (ok && !e) FlushFileBuffers(f);
+    CloseHandle(f);
+    CloseHandle(proc);
+    if (e) {
+        DeleteFileW(path.c_str());
+        // MiniDumpWriteDump reports an HRESULT in GetLastError: keep it whole for the log
+        return e ? e : 1;
+    }
+    return 0;
+}
+
 void HangWatchStart(HWND main) {
     g_watchWnd = main;
     g_pong = GetTickCount64();
+    g_uiTid = GetCurrentThreadId();  // called on the UI thread
+    g_uiThread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, g_uiTid);
     std::thread([] {
         bool hung = false, dumped = false;
         ULONGLONG hangFrom = 0;
@@ -390,35 +547,35 @@ void HangWatchStart(HWND main) {
             if (!hung && since > 5000) {
                 hung = true;
                 hangFrom = g_pong.load();
-                LogAt(LV_WARN, L"Интерфейс",
-                      L"Окно WVC не отвечает уже 5 с (поток интерфейса занят или завис). Камера и захват работают в "
-                      L"своих потоках; если окно не оживёт — закройте WVC через трей или диспетчер задач");
+                HangLog(LV_WARN,
+                        L"Окно WVC не отвечает уже 5 с (поток интерфейса занят или завис). Камера и захват работают в "
+                        L"своих потоках; если окно не оживёт — закройте WVC через трей или диспетчер задач");
+                HangLog(LV_WARN, L"Где стоит поток интерфейса (" + std::to_wstring(g_uiTid) + L"): " + UiThreadStack());
             }
-            if (hung && !dumped && since > 15000 && g_writeDump) {
+            if (hung && !dumped && since > 15000) {
                 dumped = true;
-                // where the UI thread is stuck: a dump of the whole process (no exception)
-                wchar_t path[MAX_PATH + 64] = {};
-                DWORD err = 0;
-                static DumpJob job;
-                SYSTEMTIME st;
-                GetLocalTime(&st);
-                job.ep = nullptr;
-                job.tid = 0;
-                swprintf(job.path, MAX_PATH + 64, L"%ls\\WVC-hang-%04u%02u%02u-%02u%02u%02u.dmp", g_dumpDir, st.wYear,
-                         st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
-                DumpThread(&job);
-                err = job.err;
-                if (job.ok) wcsncpy(path, job.path, MAX_PATH + 63);
-                if (path[0])
-                    LogAt(LV_WARN, L"Интерфейс", std::wstring(L"Окно не отвечает 15 с — сохранён дамп зависания: ") + path);
-                else
-                    LogWinErr(LV_WARN, L"Интерфейс", L"Дамп зависания не записан", err);
+                HangLog(LV_WARN, L"Окно не отвечает 15 с. Стек потока интерфейса сейчас: " + UiThreadStack());
+                if (!g_writeDump || !g_dumpDir[0]) {
+                    HangLog(LV_WARN, L"Дамп зависания не записан: dbghelp.dll не загрузилась");
+                } else {
+                    HangLog(LV_WARN, L"Пишу дамп зависания (отдельным процессом; не закрывайте WVC ещё ~10 с)…");
+                    SYSTEMTIME st;
+                    GetLocalTime(&st);
+                    wchar_t path[MAX_PATH + 64] = {};
+                    swprintf(path, MAX_PATH + 64, L"%ls\\WVC-hang-%04u%02u%02u-%02u%02u%02u.dmp", g_dumpDir, st.wYear,
+                             st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+                    std::wstring how;
+                    if (HangDump(path, &how))
+                        HangLog(LV_WARN, std::wstring(L"Дамп зависания сохранён: ") + path + L" (" + how + L")");
+                    else
+                        HangLog(LV_WARN, L"Дамп зависания не записан: " + how);
+                }
             }
             if (hung && since < 2000) {
                 hung = false;
                 wchar_t b[32];
                 swprintf(b, 32, L"%.0f", (g_pong.load() - hangFrom) / 1000.0);
-                LogAt(LV_INFO, L"Интерфейс", std::wstring(L"Окно WVC снова отвечает (не отвечало около ") + b + L" с)");
+                HangLog(LV_INFO, std::wstring(L"Окно WVC снова отвечает (не отвечало около ") + b + L" с)");
             }
         }
     }).detach();

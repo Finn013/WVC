@@ -1,4 +1,4 @@
-// WVC 0.18.1 — лёгкая виртуальная камера в стиле OBS: сцены, любое число источников, размещение мышью.
+// WVC 0.18.2 — лёгкая виртуальная камера в стиле OBS: сцены, любое число источников, размещение мышью.
 // Общие объявления для всех файлов приложения.
 #pragma once
 
@@ -40,9 +40,9 @@
 #include <thread>
 #include <vector>
 
-#define WVC_VERSION L"0.18.1"
+#define WVC_VERSION L"0.18.2"
 #define WVC_VERSION_NUM 18  // minor number, for the update check
-#define WVC_VERSION_PATCH 1  // 0.18.1: fix number (0.18 and older clients read «0.18.1» as 0.18)
+#define WVC_VERSION_PATCH 2  // 0.18.1+: fix number (0.18 and older clients read «0.18.x» as 0.18)
 // 0.18: the camera DLL did not change in 0.18 — WVC expects WVCCam.dll 0.17 (no camera reinstall needed)
 #define WVC_DLL_VERSION L"0.17"
 
@@ -72,6 +72,7 @@ std::wstring Trim(const std::wstring& s);
 enum LogLevel { LV_ERR = 0, LV_WARN = 1, LV_INFO = 2, LV_DEBUG = 3 };
 extern std::atomic<bool> g_logVerbose;
 void LogAt(int level, const wchar_t* module, const std::wstring& m);
+bool LogTryAt(int level, const wchar_t* module, const std::wstring& m, unsigned waitMs);  // 0.18.2: false = log busy
 inline void LogE(const wchar_t* module, const std::wstring& m) { LogAt(LV_ERR, module, m); }
 inline void LogW(const wchar_t* module, const std::wstring& m) { LogAt(LV_WARN, module, m); }
 inline void LogI(const wchar_t* module, const std::wstring& m) { LogAt(LV_INFO, module, m); }
@@ -100,6 +101,7 @@ extern std::wstring g_lastCrashText;  // 0.18.1: the last run's crash record (em
 void CrashSessionEnd();            // every exit WVC itself knows about
 std::vector<std::wstring> CrashDumpFiles();  // newest first
 void HangWatchStart(HWND main);
+int HangDumpMain(const wchar_t* args);  // 0.18.2: «WVC.exe --hangdump <pid> <file>» (a helper process writes the dump)
 void HangPong();
 void HangExpect(bool on);  // around a known long wait on the UI thread (UAC prompt, report)
 bool BusyWithUac();        // 0.18.1: inside HangExpect or < 5 s after it (GDI capture fails then: not worth a warning)
@@ -329,6 +331,8 @@ struct Input {
     std::vector<std::shared_ptr<VFrame>> pool;   // reused buffers (mx)
     ULONGLONG failedAt = 0;
     std::thread th;
+    std::atomic<bool> running{false};      // 0.18.2: the thread is still inside Run() (join would wait)
+    std::atomic<ULONGLONG> fpsFrom{0};     // 0.18.2: start of the current measuring window (start / reopen)
     ULONGLONG lastWanted = 0;
     HANDLE newFrameEv = nullptr;  // auto-reset, set on every new picture (the renderer can follow the camera's pace)
     // frames per second actually delivered
@@ -349,6 +353,7 @@ struct Input {
     void Publish(const uint8_t* bgra, int fw, int fh);  // copies
     std::shared_ptr<VFrame> Latest();
     int FpsX10() const;
+    bool FpsMeasuring() const;  // 0.18.2: no rate measured yet since the start / reopen (show «измеряю…», not 0.0)
     void Clear();
     virtual void Start() = 0;
     virtual void Halt();
@@ -381,10 +386,12 @@ struct CamMode {
     UINT32 w = 0, h = 0, num = 0, den = 1;
     double fpsMin = 0;     // MF_MT_FRAME_RATE_RANGE_MIN / DirectShow MaxFrameInterval (0 = not given)
     bool viaDs = false;    // reported only by DirectShow (IAMStreamConfig); WVC asks Media Foundation for this rate
+    bool bad = false;      // 0.18.2: failed on this camera (0xC00D3704 / too few frames) — «Авто» skips it
     std::wstring fourcc;
     double Fps() const { return den ? static_cast<double>(num) / den : 0; }
     std::wstring Key() const;    // "1280x720@30.00/MJPG"
     std::wstring Label() const;  // "1280×720, 30 к/с, MJPG"
+    std::wstring UiLabel() const;  // 0.18.2 «Формат камеры»: "1920×1080, 30 к/с — MJPG (сжатие, рекомендуется)"
 };
 std::vector<CamMode> CamModesFor(const std::wstring& link);  // seen when the camera was last opened
 // what the camera says about its frame rate (known once it has been opened)
@@ -395,10 +402,19 @@ struct CamFpsInfo {
     std::wstring best;     // label of the fastest (largest) mode
 };
 CamFpsInfo CamFpsFor(const std::wstring& link);
-bool CamRelinkCheck();  // 0.18.1 (UI thread): sources whose camera moved to another USB port follow it
+bool CamRelinkCheck(const std::vector<CamDevice>& cams);  // 0.18.1 (UI thread): sources whose camera moved follow it
+// 0.18.2: the camera list is asked on a worker thread; the UI uses the last answer
+std::vector<CamDevice> CamListCached(bool* known);
+void CamListRefreshAsync(HWND notify, UINT msg);  // posts msg to notify when the new list is in the cache
+static const UINT WM_WVC_CAMLIST = WM_APP + 45;
+// 0.18.2: modes that failed on a camera (per vid/pid, settings.ini [CamBad …]); the webcam thread posts
+// WM_WVC_CAMBAD to g_notify, the UI thread writes them (the ini is UI-only)
+void CamBadSave();
+static const UINT WM_WVC_CAMBAD = WM_APP + 44;
 void WebcamRestart(const std::wstring& link);  // «Перезапустить камеру»: reopen the device (after Zoom & co.)
 struct InputStats {
     bool exists = false;
+    bool measuring = false;  // 0.18.2: the rate is not measured yet (fpsX10 = 0 means «unknown», not «no frames»)
     int status = 0, fpsX10 = 0, w = 0, h = 0;
     std::wstring info;
 };

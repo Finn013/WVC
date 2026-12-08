@@ -1413,6 +1413,7 @@ static void RenderLoop(int W, int H, int fps) {
     std::wstring keyA, keyB, pauseKey;
     int frames = 0, tick = 0;
     ULONGLONG fpsT0 = GetTickCount64(), logAt = GetTickCount64();
+    bool wasLive = false;  // 0.18.2: the first «Вывод» log line comes 3 s after «Старт», when the rates are measured
     int ver = -1;
     Project p;
     // timing: QPC, the frame period in ticks (1000/60 is not a whole number of ms)
@@ -1538,6 +1539,8 @@ static void RenderLoop(int W, int H, int fps) {
         }
         ++tick;
         const bool live = g_streaming && !g_paused;
+        if (live && !wasLive) logAt = GetTickCount64() - 7000;  // 10 s period − 7 s = first line 3 s after the start
+        wasLive = live;
         const Scene* cur = CurSceneC(p);
         // follow the camera: wait for its next picture, so every camera frame is sent exactly once (no beat between
         // two 30 fps clocks that shows as a skipped / doubled frame)
@@ -1749,7 +1752,10 @@ static void RenderLoop(int W, int H, int fps) {
                     if (!it.visible || (it.type != IT_WEBCAM && it.type != IT_PHONE && it.type != IT_MEDIA)) continue;
                     const InputStats st = InputStatsFor(InputKeyOf(it));
                     if (!st.exists) continue;
-                    swprintf(b, 200, L" · «%ls» %.1f к/с", it.name.substr(0, 24).c_str(), st.fpsX10 / 10.0);
+                    if (st.measuring)  // 0.18.2: not «0.0 к/с» before the first second of frames is counted
+                        swprintf(b, 200, L" · «%ls» измеряю…", it.name.substr(0, 24).c_str());
+                    else
+                        swprintf(b, 200, L" · «%ls» %.1f к/с", it.name.substr(0, 24).c_str(), st.fpsX10 / 10.0);
                     line += b;
                 }
             {
@@ -1769,7 +1775,8 @@ static void RenderLoop(int W, int H, int fps) {
                         const InputStats st = InputStatsFor(InputKeyOf(it));
                         if (st.exists && !st.info.empty())
                             LogAt(lv, L"Вывод", L"  «" + it.name + L"»: " + st.info + L", получено " +
-                                                    std::to_wstring(st.fpsX10 / 10) + L"." + std::to_wstring(st.fpsX10 % 10) + L" к/с");
+                                                    (st.measuring ? std::wstring(L"измеряю…")
+                                                                  : std::to_wstring(st.fpsX10 / 10) + L"." + std::to_wstring(st.fpsX10 % 10) + L" к/с"));
                     }
             }
             frames = 0;

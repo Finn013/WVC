@@ -3804,8 +3804,9 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             FollowTick();
         } else if (wp == kTimerDevices) {
             KillTimer(hwnd, kTimerDevices);
-            EnumWebcams();     // 0.17: logs cameras plugged in / out
-            CamRelinkCheck();  // 0.18.1: a camera on another USB port: its sources follow it
+            // 0.17: logs cameras plugged in / out; 0.18.2: asked on a worker thread (MFEnumDeviceSources may wait
+            // for the camera service), the answer comes back as WM_WVC_CAMLIST
+            CamListRefreshAsync(hwnd, WM_WVC_CAMLIST);
         }
         return 0;
     case WM_DEVICECHANGE:
@@ -3819,6 +3820,13 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case WM_WVC_PING: HangPong(); return 0;
+    case WM_WVC_CAMLIST: {  // 0.18.2: a fresh camera list (worker thread)
+        bool known = false;
+        const auto cams = CamListCached(&known);
+        if (known) CamRelinkCheck(cams);  // 0.18.1: a camera on another USB port: its sources follow it
+        return 0;
+    }
+    case WM_WVC_CAMBAD: CamBadSave(); return 0;  // 0.18.2: a webcam mode failed: remember it in settings.ini
     case WM_WVC_CRASHNOTE:
         if (MessageBoxW(hwnd, L"В прошлый раз WVC закрылась аварийно, подробности в журнале.\n\nОткрыть журнал?", L"WVC",
                         MB_YESNO | MB_ICONWARNING) == IDYES)
@@ -4186,6 +4194,7 @@ int DoRegisterCamera(bool reg);  // ui_settings.cpp
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int nCmdShow) {
     CrashInstall();  // 0.17: a crash anywhere from here on leaves a line in wvc.log and a dump
+    if (cmdLine && wcsncmp(cmdLine, L"--hangdump ", 11) == 0) return HangDumpMain(cmdLine + 11);  // 0.18.2
     if (cmdLine && wcsstr(cmdLine, L"--register")) return DoRegisterCamera(true);
     if (cmdLine && wcsstr(cmdLine, L"--unregister")) return DoRegisterCamera(false);
 
@@ -4267,8 +4276,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int nCmdShow) {
     if (!LoadCameraDll())
         LogE(L"Камера", L"Не загрузился WVCCam.dll рядом с WVC.exe — распакуйте WVC.zip целиком (антивирус мог удалить файл)");
     RenderStart();  // the camera exists while WVC runs; Start / Stop only switch the picture
-    EnumWebcams();     // 0.17: the list of cameras goes to the log once
-    CamRelinkCheck();  // 0.18.1: saved camera links from another USB port -> the same camera now
+    // 0.17: the list of cameras goes to the log once (before the window: no hang watch yet, nothing to block)
+    CamRelinkCheck(EnumWebcams());  // 0.18.1: saved camera links from another USB port -> the same camera now
 
     {
         const int sdpi = static_cast<int>(GetDpiForSystem());

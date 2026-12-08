@@ -1,7 +1,8 @@
 // WVC 0.17: the log of the whole program.
 // Every line: "2026-12-07 14:26:00.123 ИНФО     [Камера] text". Levels: ОШИБКА / ПРЕДУПР / ИНФО / ПОДРОБНО («Подробно» is
 // written only when switched on in the log window). The same line repeated within 10 s is written once and then
-// «… повторилось N раз за 10 с»; 0.18.1: a line repeating for over a minute gets one summary per 5 min. Recent lines stay in memory for «Справка → Журнал»; the file is wvc.log next to
+// «… повторилось N раз за 10 с» (0.18.2: only for N ≥ 2; a single repeat is written as it was; indented list lines are
+// never folded); 0.18.1: a line repeating for over a minute gets one summary per 5 min. Recent lines stay in memory for «Справка → Журнал»; the file is wvc.log next to
 // WVC.exe (UTF-8, rotated to wvc.log.1 at ~1 MB; when the folder is read-only: %LOCALAPPDATA%\WVC\wvc.log).
 // The camera DLL (inside Zoom / Telegram / browsers) writes %LOCALAPPDATA%\WVC\camera-dll.log in the same format;
 // the log window shows both, merged by time.
@@ -21,6 +22,7 @@ struct Rep {
     ULONGLONG last = 0;    // its last occurrence
     bool longMode = false; // repeating for over a minute: one summary per 5 min
     unsigned n = 0;
+    SYSTEMTIME lastSt{};   // 0.18.2: local time of the last suppressed one (a single repeat is written as it was)
     int lv = LV_INFO;
     std::wstring mod, msg;
 };
@@ -89,9 +91,10 @@ const wchar_t* LevelTag(int lv) {
     }
 }
 
-void EmitLocked(int lv, const std::wstring& mod, const std::wstring& m) {
+void EmitLocked(int lv, const std::wstring& mod, const std::wstring& m, const SYSTEMTIME* at = nullptr) {
     SYSTEMTIME st;
-    GetLocalTime(&st);
+    if (at) st = *at;
+    else GetLocalTime(&st);
     wchar_t ts[64];
     swprintf(ts, 64, L"%04u-%02u-%02u %02u:%02u:%02u.%03u %ls ", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute,
              st.wSecond, st.wMilliseconds, LevelTag(lv));
@@ -116,7 +119,10 @@ void FlushRepsLocked(ULONGLONG now, bool all) {
             ++it;
             continue;
         }
-        if (r.n) {
+        if (r.n == 1) {
+            // 0.18.2: one repeat is not worth a summary («повторилось 1 раз»): the line itself, with its own time
+            EmitLocked(r.lv, r.mod, r.msg, &r.lastSt);
+        } else if (r.n >= 2) {
             const ULONGLONG span = (std::max<ULONGLONG>)(1000, (std::min)(now, r.last + 1) - r.first);
             if (r.longMode) {
                 const unsigned mins = static_cast<unsigned>((now - r.streak + 30000) / 60000);
@@ -166,12 +172,16 @@ const wchar_t* GuessModule(const std::wstring& m) {
 }
 }  // namespace
 
-void LogAt(int lv, const wchar_t* mod, const std::wstring& m) {
-    if (lv == LV_DEBUG && !g_logVerbose) return;
-    const std::wstring md = mod && *mod ? mod : L"Программа";
+namespace {
+void LogLocked(int lv, const std::wstring& md, const std::wstring& m) {
     const ULONGLONG now = GetTickCount64();
-    std::lock_guard<std::mutex> lk(g_logMx);
     FlushRepsLocked(now, false);
+    // 0.18.2: lines of a list (indented: «  MF поток …», «  DS: …», «  «Веб-камера»: …») are never folded — a folded
+    // list item came back later as «… повторилось 1 раз: DS: …» out of its place
+    if (m.size() >= 2 && m[0] == L' ' && m[1] == L' ') {
+        EmitLocked(lv, md, m);
+        return;
+    }
     std::wstring key = md;
     key += L'\x1';
     key += m;
@@ -179,6 +189,7 @@ void LogAt(int lv, const wchar_t* mod, const std::wstring& m) {
     if (it != g_reps.end()) {
         ++it->second.n;
         it->second.last = now;
+        GetLocalTime(&it->second.lastSt);
         return;
     }
     if (g_reps.size() > 600) FlushRepsLocked(now, true);
@@ -191,6 +202,29 @@ void LogAt(int lv, const wchar_t* mod, const std::wstring& m) {
     r.msg = m;
     g_reps.emplace(std::move(key), std::move(r));
     EmitLocked(lv, md, m);
+}
+}  // namespace
+
+void LogAt(int lv, const wchar_t* mod, const std::wstring& m) {
+    if (lv == LV_DEBUG && !g_logVerbose) return;
+    const std::wstring md = mod && *mod ? mod : L"Программа";
+    std::lock_guard<std::mutex> lk(g_logMx);
+    LogLocked(lv, md, m);
+}
+
+// 0.18.2: for the hang watchdog — never waits for the log lock longer than waitMs (the hung thread may hold it)
+bool LogTryAt(int lv, const wchar_t* mod, const std::wstring& m, unsigned waitMs) {
+    if (lv == LV_DEBUG && !g_logVerbose) return true;
+    const std::wstring md = mod && *mod ? mod : L"Программа";
+    const ULONGLONG end = GetTickCount64() + waitMs;
+    for (;;) {
+        if (g_logMx.try_lock()) break;
+        if (GetTickCount64() >= end) return false;
+        Sleep(10);
+    }
+    std::lock_guard<std::mutex> lk(g_logMx, std::adopt_lock);
+    LogLocked(lv, md, m);
+    return true;
 }
 
 void LogMsg(const std::wstring& m) { LogAt(LV_INFO, GuessModule(m), m); }

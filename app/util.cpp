@@ -669,6 +669,26 @@ bool ImageSize(const std::wstring& path, int* w, int* h) {
     return ok;
 }
 
+// 0.18.2: the last list (any thread may ask Windows; the UI reads this instead of waiting)
+static std::mutex g_camCacheMx;
+static std::vector<CamDevice> g_camCache;
+static bool g_camCacheKnown = false;
+
+std::vector<CamDevice> CamListCached(bool* known) {
+    std::lock_guard<std::mutex> lk(g_camCacheMx);
+    if (known) *known = g_camCacheKnown;
+    return g_camCache;
+}
+
+void CamListRefreshAsync(HWND notify, UINT msg) {
+    std::thread([notify, msg] {
+        const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        EnumWebcams();  // fills the cache
+        if (SUCCEEDED(hr)) CoUninitialize();
+        if (notify && IsWindow(notify)) PostMessageW(notify, msg, 0, 0);
+    }).detach();
+}
+
 std::vector<CamDevice> EnumWebcams() {
     std::vector<CamDevice> v;
     IMFAttributes* a = nullptr;
@@ -696,6 +716,9 @@ std::vector<CamDevice> EnumWebcams() {
             devs[i]->Release();
         }
         CoTaskMemFree(devs);
+        std::lock_guard<std::mutex> lk(g_camCacheMx);
+        g_camCache = v;
+        g_camCacheKnown = true;
     }
     a->Release();
     // 0.17: cameras plugged in / out since the last look

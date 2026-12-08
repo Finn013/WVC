@@ -3,6 +3,7 @@
 #include "common.h"
 #include <dshow.h>
 #include <dvdmedia.h>  // VIDEOINFOHEADER2
+#include <set>
 // dshow.h: IAMStreamConfig: the driver's own list of modes when Media Foundation shows only 30 к/с
 
 bool g_wsaOk = false;
@@ -136,6 +137,12 @@ int Input::FpsX10() const {
     const ULONGLONG last = lastFrameAt;
     if (!last || GetTickCount64() - last > 2000) return 0;
     return fpsX10;
+}
+
+bool Input::FpsMeasuring() const {
+    if (FpsX10() > 0 || status == 3) return false;
+    const ULONGLONG from = fpsFrom;
+    return from && GetTickCount64() - from < 2500;  // the rate is counted over 1 s once frames come
 }
 
 void Input::Clear() {
@@ -329,6 +336,25 @@ std::wstring CamMode::Key() const {
     return b;
 }
 
+// 0.18.2: the «Формат камеры» list says what the format means
+std::wstring CamMode::UiLabel() const {
+    wchar_t b[100];
+    const double f = Fps();
+    if (std::fabs(f - std::round(f)) < 0.05)
+        swprintf(b, 100, L"%u×%u, %d к/с", w, h, static_cast<int>(std::lround(f)));
+    else
+        swprintf(b, 100, L"%u×%u, %.2f к/с", w, h, f);
+    std::wstring t = b;
+    if (fourcc == L"MJPG") t += L" — MJPG (сжатие, рекомендуется)";
+    else if (fourcc == L"H264" || fourcc == L"HEVC") t += L" — " + fourcc + L" (видеосжатие)";
+    else if (fourcc == L"NV12" || fourcc == L"YUY2" || fourcc == L"I420" || fourcc == L"YV12" || fourcc == L"UYVY")
+        t += L" — " + fourcc + L" (без сжатия)";
+    else t += L" — " + fourcc;
+    if (viaDs) t += L" (DirectShow)";
+    if (bad) t += L" — не работал на этой камере";
+    return t;
+}
+
 std::wstring CamMode::Label() const {
     wchar_t b[100];
     const double f = Fps();
@@ -347,7 +373,140 @@ std::vector<CamMode> CamModesFor(const std::wstring& link) {
 
 static std::map<std::wstring, CamFpsInfo> g_fpsInfo;   // under g_modesMx
 static std::map<std::wstring, std::vector<CamMode>> g_dsModes;  // asked once per device and run
-static std::map<std::wstring, bool> g_modesLogged;              // the raw list goes to the log once per device and run
+static std::map<std::wstring, int> g_dsRaw;                     // 0.18.2: entries in the driver's list (before dedup)
+static std::map<std::wstring, std::wstring> g_modesSig;         // 0.18.2: the last list logged, per device
+static std::map<std::wstring, bool> g_fpsOk;                    // 0.18.2: a mode reached ≥ 95 % of its rate this run
+
+// ---------------------------------------------------------------------------
+// 0.18.2: modes that failed on a camera (0xC00D3704 «MFT оборудования не удалось начать передачу», or far fewer
+// frames than declared): remembered per camera model (vid/pid) in settings.ini [CamBad vid_xxxx&pid_xxxx] Modes=…;
+// «Авто» takes the next one. The ini is touched on the UI thread only (CamBadLoad / CamBadSave).
+// ---------------------------------------------------------------------------
+static std::wstring LinkIdPart(const std::wstring& link, const wchar_t* tag);
+static std::map<std::wstring, std::set<std::wstring>> g_bad;  // device id -> mode keys (under g_modesMx)
+static std::set<std::wstring> g_badLoaded;
+
+static std::wstring CamDevId(const std::wstring& link) {
+    const std::wstring v = LinkIdPart(link, L"vid_"), p = LinkIdPart(link, L"pid_");
+    if (!v.empty() && !p.empty()) return v + L"&" + p;
+    return CamCtlSec(link).substr(7);  // not USB: the hash of the link
+}
+
+void CamBadLoad(const std::wstring& link) {  // UI thread
+    const std::wstring id = CamDevId(link);
+    {
+        std::lock_guard<std::mutex> lk(g_modesMx);
+        if (g_badLoaded.count(id)) return;
+    }
+    const std::wstring v = g_ini.Str(L"CamBad " + id, L"Modes");
+    std::set<std::wstring> keys;
+    size_t a = 0;
+    while (a < v.size()) {
+        size_t e = v.find(L';', a);
+        if (e == std::wstring::npos) e = v.size();
+        if (e > a) keys.insert(v.substr(a, e - a));
+        a = e + 1;
+    }
+    std::lock_guard<std::mutex> lk(g_modesMx);
+    g_badLoaded.insert(id);
+    g_bad[id].insert(keys.begin(), keys.end());
+}
+
+void CamBadSave() {  // UI thread (WM_WVC_CAMBAD)
+    std::map<std::wstring, std::set<std::wstring>> all;
+    {
+        std::lock_guard<std::mutex> lk(g_modesMx);
+        all = g_bad;
+    }
+    for (const auto& kv : all) {
+        std::wstring v;
+        for (const auto& k : kv.second) v += (v.empty() ? L"" : L";") + k;
+        if (!v.empty()) g_ini.Set(L"CamBad " + kv.first, L"Modes", v);
+    }
+    g_projDirty = true;
+}
+
+static bool CamBadHas(const std::wstring& link, const std::wstring& key) {
+    std::lock_guard<std::mutex> lk(g_modesMx);
+    auto it = g_bad.find(CamDevId(link));
+    return it != g_bad.end() && it->second.count(key) != 0;
+}
+
+// webcam thread: remember + tell the UI thread to save
+// returns false when it was already known (then «Авто» has nothing new to try: no instant reopen loop)
+static bool CamBadMark(const std::wstring& link, const std::wstring& who, const CamMode& m, const std::wstring& why, bool autoMode) {
+    {
+        std::lock_guard<std::mutex> lk(g_modesMx);
+        if (!g_bad[CamDevId(link)].insert(m.Key()).second) return false;
+        auto it = g_modes.find(link);
+        if (it != g_modes.end())
+            for (auto& x : it->second)
+                if (x.Key() == m.Key()) x.bad = true;
+    }
+    LogI(L"Веб-камера", L"Камера " + who + L": режим " + m.Label() + L" запомнен как неподходящий для этой камеры (" + why +
+                           L")" + (autoMode ? L" — «Авто» берёт следующий" : L" — в «Авто» он больше не выбирается"));
+    if (g_notify) PostMessageW(g_notify, WM_WVC_CAMBAD, 0, 0);
+    return true;
+}
+
+// 0.18.2 «Авто»: MJPG first (the camera compresses: USB has room, decoding is cheap) — the largest up to 1920×1080 with
+// the highest rate the output can use; then H264; uncompressed NV12 / YUY2 only when it fits a USB 2.0 port (~24 MB/s:
+// «2K HD Camera» lists NV12 1440×1080 30 к/с = 70 MB/s, which failed with 0xC00D3704 and then gave ~25 к/с)
+static double UsbMBps(const CamMode& m) {
+    double bpp = 2;
+    if (m.fourcc == L"NV12" || m.fourcc == L"I420" || m.fourcc == L"YV12") bpp = 1.5;
+    else if (m.fourcc == L"RGB24") bpp = 3;
+    else if (m.fourcc == L"RGB32") bpp = 4;
+    return static_cast<double>(m.w) * m.h * bpp * m.Fps() / 1e6;
+}
+static bool CompressedFcc(const std::wstring& f) { return f == L"MJPG" || f == L"H264" || f == L"HEVC"; }
+
+// a better than b for an output of wantFps
+static bool AutoBetter(const CamMode& a, const CamMode& b, int wantFps) {
+    const double cap = wantFps + 0.5;
+    const double ea = (std::min)(a.Fps(), cap), eb = (std::min)(b.Fps(), cap);
+    if (std::fabs(ea - eb) > 0.5) return ea > eb;
+    const UINT64 aa = static_cast<UINT64>(a.w) * a.h, ab = static_cast<UINT64>(b.w) * b.h;
+    if (aa != ab) return aa > ab;
+    if (a.viaDs != b.viaDs) return !a.viaDs;  // Media Foundation's own modes before DirectShow rates
+    return a.Fps() < b.Fps();                 // no faster than needed
+}
+
+static int AutoPick(const std::vector<CamMode>& modes, int wantFps, const std::function<bool(const CamMode&)>& skip,
+                    std::wstring* why) {
+    auto bestOf = [&](const std::function<bool(const CamMode&)>& ok) {
+        int best = -1;
+        for (size_t i = 0; i < modes.size(); ++i) {
+            const CamMode& m = modes[i];
+            if (skip(m) || !ok(m)) continue;
+            if (best < 0 || AutoBetter(m, modes[static_cast<size_t>(best)], wantFps)) best = static_cast<int>(i);
+        }
+        return best;
+    };
+    int b = bestOf([](const CamMode& m) { return m.fourcc == L"MJPG" && m.w <= 1920 && m.h <= 1080; });
+    if (b >= 0) {
+        *why = L"MJPG — сжатие на камере";
+        return b;
+    }
+    b = bestOf([](const CamMode& m) { return (m.fourcc == L"H264" || m.fourcc == L"HEVC") && m.w <= 1920 && m.h <= 1080; });
+    if (b >= 0) {
+        *why = L"MJPG нет — видеосжатие " + modes[static_cast<size_t>(b)].fourcc;
+        return b;
+    }
+    b = bestOf([](const CamMode& m) { return !CompressedFcc(m.fourcc) && m.w <= 1920 && m.h <= 1080 && UsbMBps(m) <= 24.5; });
+    if (b >= 0) {
+        *why = L"без сжатия, влезает в USB 2.0";
+        return b;
+    }
+    b = bestOf([](const CamMode& m) { return m.w <= 1920 && m.h <= 1080; });
+    if (b >= 0) {
+        *why = L"другого нет";
+        return b;
+    }
+    b = bestOf([](const CamMode&) { return true; });
+    *why = L"другого нет";
+    return b;
+}
 
 CamFpsInfo CamFpsFor(const std::wstring& link) {
     std::lock_guard<std::mutex> lk(g_modesMx);
@@ -395,8 +554,9 @@ static std::wstring DevInstancePart(const std::wstring& path) {
     return l;
 }
 
-static std::vector<CamMode> DsProbe(const std::wstring& link, const std::wstring& camName) {
+static std::vector<CamMode> DsProbe(const std::wstring& link, const std::wstring& camName, int* rawCount) {
     std::vector<CamMode> out;
+    *rawCount = 0;
     const std::wstring want = DevInstancePart(link);
     ICreateDevEnum* de = nullptr;
     IEnumMoniker* em = nullptr;
@@ -526,7 +686,16 @@ static std::vector<CamMode> DsProbe(const std::wstring& link, const std::wstring
     }
     em->Release();
     de->Release();
-    return out;
+    // 0.18.2: drivers list every mode twice (VIDEOINFOHEADER and VIDEOINFOHEADER2): «DirectShow даёт 50 режимов» was
+    // 25 modes, and the log folded the second copy of each into «… повторилось 1 раз: DS: …» — one entry per mode
+    *rawCount = static_cast<int>(out.size());
+    std::vector<CamMode> uniq;
+    for (const auto& m : out) {
+        bool dup = false;
+        for (const auto& u : uniq) dup = dup || u.Key() == m.Key();
+        if (!dup) uniq.push_back(m);
+    }
+    return uniq;
 }
 
 static void CamWanted(const std::wstring& link, std::wstring* mode, bool* rgb) {
@@ -563,18 +732,46 @@ struct WebcamInput : Input {
     bool convWarned = false;     // a frame format Convert cannot handle: said once per session
     int opens = 0;
     bool absent = false;         // 0.18.1: the link is not among the cameras Windows lists now
-    std::wstring Who() const { return L"«" + (camName.empty() ? link.substr(0, 60) : camName) + L"»"; }
+    mutable std::mutex nameMx;   // 0.18.2: Who() is also read by the UI thread (stuck-step messages)
+    std::wstring Who() const {
+        std::lock_guard<std::mutex> lk(nameMx);
+        return L"«" + (camName.empty() ? link.substr(0, 60) : camName) + L"»";
+    }
     // the open device: another thread may shut it down so a ReadSample stuck on a busy camera returns at once
     std::mutex smx;
     IMFMediaSource* live = nullptr;
     std::atomic<bool> restartNow{false};       // «Перезапустить камеру»: reopen at once, not after 3 s
     std::atomic<ULONGLONG> sessionAt{0};       // when the current session opened the device (0 = none)
+    // 0.18.2: what the thread is doing now (a Media Foundation / driver call that may hang) and since when —
+    // InputsSync (UI) watches it without waiting: 8 s → the device is shut down, 20 s → the thread is left behind
+    std::atomic<const wchar_t*> step{nullptr};
+    std::atomic<ULONGLONG> stepAt{0};
+    std::atomic<bool> stepKicked{false};
+    std::atomic<bool> abandoned{false};
+    void Step(const wchar_t* s) {
+        stepAt = GetTickCount64();
+        stepKicked = false;
+        step = s;
+    }
+    // 0.18.2: IMFMediaSource::Shutdown on a worker thread — on a wedged camera it can wait as long as the stuck
+    // ReadSample / SetCurrentMediaType; the caller (the UI thread) never waits for it, and smx is held only to AddRef
     void Kick(bool reopen) {
         if (reopen) restartNow = true;
-        std::lock_guard<std::mutex> lk(smx);
-        if (live) live->Shutdown();
+        IMFMediaSource* s = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(smx);
+            s = live;
+            if (s) s->AddRef();
+        }
+        if (!s) return;
+        std::thread([s] {
+            const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            s->Shutdown();
+            s->Release();
+            if (SUCCEEDED(hr)) CoUninitialize();
+        }).detach();
     }
-    void Halt() override {
+    void Halt() override {  // 0.18.2: called on a reaper thread (ReapAsync) or for a thread that has already ended
         stop = true;
         Kick(false);
         if (th.joinable()) th.join();
@@ -585,14 +782,26 @@ struct WebcamInput : Input {
         restartNow = false;
         status = 1;
         if (g_hideGlare) gateArm = true;
-        th = std::thread([this] { Run(); });
+        running = true;
+        fpsFrom = GetTickCount64();
+        th = std::thread([this] {
+            Run();
+            Step(nullptr);
+            running = false;
+        });
     }
     void Run() {
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        for (const auto& c : EnumWebcams())
-            if (_wcsicmp(c.link.c_str(), link.c_str()) == 0) camName = c.name;
+        Step(L"список камер (MFEnumDeviceSources)");
+        {
+            std::wstring nm;
+            for (const auto& c : EnumWebcams())
+                if (_wcsicmp(c.link.c_str(), link.c_str()) == 0) nm = c.name;
+            std::lock_guard<std::mutex> lk(nameMx);
+            if (!nm.empty()) camName = nm;
+            absent = nm.empty();
+        }
         const int lv = opens++ == 0 ? LV_INFO : LV_DEBUG;  // retries every 3 s: only in «Подробно»
-        absent = camName.empty();
         if (absent)
             LogAt(lv == LV_INFO ? LV_WARN : LV_DEBUG, L"Веб-камера",
                   L"Камера " + Who() + L" не подключена (её нет среди камер Windows, и такой же камеры на другом "
@@ -609,20 +818,6 @@ struct WebcamInput : Input {
             LogI(L"Веб-камера", L"Камера " + Who() + L" закрыта");
         }
         CoUninitialize();
-    }
-
-    // automatic choice: frame rate first (at least the camera's FPS), then size near the output height, then
-    // formats that are cheap to convert (MJPG / NV12 before YUY2 at HD sizes; others last)
-    static double Score(const CamMode& m, int wantFps, int targetH) {
-        const double f = m.Fps();
-        double s = 0;
-        if (f + 0.5 < wantFps) s += (wantFps - f) * 1e6;
-        else if (f > wantFps * 1.3) s += 2e3;  // faster than the output: wasted work, slightly worse
-        if (m.h > 1080 || m.w > 1920) s += 5e5;
-        s += std::fabs(static_cast<double>(m.h) - targetH) * 10;
-        if (m.fourcc == L"YUY2" && m.h >= 720) s += 60;
-        else if (m.fourcc != L"MJPG" && m.fourcc != L"NV12" && m.fourcc != L"YUY2") s += 3e5;
-        return s;
     }
 
     int Session(int round) {
@@ -648,7 +843,9 @@ struct WebcamInput : Input {
         HRESULT hrStep = S_OK;
         const wchar_t* failStep = nullptr;  // 0.17: which step failed (for the log)
         convWarned = false;
+        std::wstring autoWhy;
         do {
+            Step(L"MFCreateDeviceSource (открытие камеры)");
             failStep = L"MFCreateAttributes";
             if (FAILED(hrStep = MFCreateAttributes(&a, 2))) break;
             a->SetGUID(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID);
@@ -672,14 +869,17 @@ struct WebcamInput : Input {
                 live = src;
             }
             sessionAt = GetTickCount64();
+            Step(L"настройки картинки (IAMCameraControl / IAMVideoProcAmp)");
             CamCtlOpened(link, src);
             failStep = L"MFCreateAttributes (reader)";
             if (FAILED(hrStep = MFCreateAttributes(&ra, 3))) break;
             ra->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);
             ra->SetUINT32(kLowLatencyAttr, TRUE);
             failStep = L"MFCreateSourceReaderFromMediaSource";
+            Step(L"MFCreateSourceReaderFromMediaSource");
             if (FAILED(hrStep = MFCreateSourceReaderFromMediaSource(src, ra, &rd))) break;
             failStep = nullptr;
+            Step(L"перечисление режимов (GetNativeMediaType)");
             // native formats: every type of every video stream (MJPG, NV12, YUY2, all sizes and rates). A type
             // with the same size but another rate is its own mode (the key holds the rate).
             std::vector<CamMode> modes;
@@ -783,9 +983,12 @@ struct WebcamInput : Input {
                     }
                 }
                 if (!have) {
-                    ds = DsProbe(link, camName);
+                    Step(L"список режимов DirectShow");
+                    int raw = 0;
+                    ds = DsProbe(link, camName, &raw);
                     std::lock_guard<std::mutex> lk(g_modesMx);
                     g_dsModes[link] = ds;
+                    g_dsRaw[link] = raw;
                 }
                 dsAsked = true;
             }
@@ -810,14 +1013,26 @@ struct WebcamInput : Input {
                 sidx.push_back(sidx[static_cast<size_t>(base)]);
             }
             if (!modes.empty()) {
-                bool logged = false;
+                // 0.18.2: the whole list once; asked again with the same answer (a reopen, a mode change) — one line
+                std::wstring sig;
+                for (size_t i = 0; i < mfCount; ++i) sig += std::to_wstring(sidx[i]) + L":" + modes[i].Key() + L";";
+                sig += L"|";
+                for (const auto& d : ds) sig += d.Key() + L";";
+                bool same = false;
+                int dsRaw = 0;
                 {
                     std::lock_guard<std::mutex> lk(g_modesMx);
-                    logged = g_modesLogged[link];
-                    g_modesLogged[link] = true;
+                    auto it = g_modesSig.find(link);
+                    same = it != g_modesSig.end() && it->second == sig;
+                    g_modesSig[link] = sig;
+                    auto r = g_dsRaw.find(link);
+                    dsRaw = r == g_dsRaw.end() ? 0 : r->second;
                 }
+                if (same)
+                    LogI(L"Веб-камера", L"Камера " + Who() + L": режимы те же (" + std::to_wstring(mfCount) +
+                                           (dsAsked ? L" Media Foundation + " + std::to_wstring(ds.size()) + L" DirectShow" : L"") + L")");
                 // what the driver really offers: the answer to «где 60 к/с?»
-                if (!logged) {
+                if (!same) {
                     LogMsg(L"Веб-камера: драйвер даёт " + std::to_wstring(mfCount) + L" режимов (Media Foundation), максимум " +
                            FpsText(mfTop) + L" к/с" +
                            (stillSkipped ? L" (ещё " + std::to_wstring(stillSkipped) +
@@ -828,7 +1043,11 @@ struct WebcamInput : Input {
                         LogMsg(L"  MF поток " + std::to_wstring(sidx[i]) + L" #" + std::to_wstring(idx[i]) + L": " + RawModeText(modes[i]));
                     if (dsAsked) {
                         LogMsg(L"Веб-камера: DirectShow даёт " + std::to_wstring(ds.size()) + L" режимов, максимум " + FpsText(dsTop) +
-                               L" к/с" + (ds.empty() ? L" (устройство не найдено или список пуст)" : L":"));
+                               L" к/с" +
+                               (dsRaw > static_cast<int>(ds.size())
+                                    ? L" (в списке драйвера " + std::to_wstring(dsRaw) + L" записей: повторы одного режима убраны)"
+                                    : std::wstring()) +
+                               (ds.empty() ? L" (устройство не найдено или список пуст)" : L":"));
                         for (const auto& d : ds) LogMsg(L"  DS: " + RawModeText(d));
                     }
                 }
@@ -853,6 +1072,7 @@ struct WebcamInput : Input {
                     for (const auto& o : list) dup = dup || o.Key() == m.Key();
                     if (!dup) list.push_back(m);
                 }
+                for (auto& m : list) m.bad = CamBadHas(link, m.Key());
                 std::sort(list.begin(), list.end(), [](const CamMode& x, const CamMode& y) {
                     if (x.w * x.h != y.w * y.h) return x.w * x.h > y.w * y.h;
                     if (std::fabs(x.Fps() - y.Fps()) > 0.01) return x.Fps() > y.Fps();
@@ -865,36 +1085,12 @@ struct WebcamInput : Input {
             if (!wantMode.empty())
                 for (size_t i = 0; i < modes.size() && best < 0; ++i)
                     if (modes[i].Key() == wantMode) best = static_cast<int>(i);
-            if (best < 0 && autoFps >= 50) {
-                // «Авто» for a 60 к/с output: MJPG 1920×1080 at 60 first, then 1280×720 at 60 (MJPG, NV12, YUY2)
-                struct Pref {
-                    UINT32 w, h;
-                    const wchar_t* fcc;
-                };
-                const Pref prefs[] = {{1920, 1080, L"MJPG"}, {1280, 720, L"MJPG"}, {1280, 720, L"NV12"}, {1280, 720, L"YUY2"}};
-                for (const Pref& pr : prefs) {
-                    for (int pass = 0; pass < 2 && best < 0; ++pass)  // Media Foundation modes before DirectShow ones
-                        for (size_t i = 0; i < modes.size(); ++i) {
-                            const CamMode& m = modes[i];
-                            if (m.viaDs != (pass == 1) || m.w != pr.w || m.h != pr.h || m.fourcc != pr.fcc) continue;
-                            if (m.Fps() + 0.5 < autoFps) continue;
-                            if (best < 0 || std::fabs(m.Fps() - autoFps) < std::fabs(modes[static_cast<size_t>(best)].Fps() - autoFps))
-                                best = static_cast<int>(i);
-                        }
-                    if (best >= 0) break;
-                }
-            }
+            std::set<std::wstring> refused;  // modes the camera did not accept in this session
+            auto skipMode = [&](const CamMode& m) { return refused.count(m.Key()) != 0 || CamBadHas(link, m.Key()); };
             if (best < 0) {
-                const int wantFps = autoFps;
-                const int targetH = std::clamp(g_outH > 0 ? (std::min)(g_outH, g_outW) : 1080, 480, 1080);
-                double bs = 1e300;
-                for (size_t i = 0; i < modes.size(); ++i) {
-                    const double sc = Score(modes[i], wantFps, targetH) + (modes[i].viaDs ? 100 : 0);
-                    if (sc < bs) {
-                        bs = sc;
-                        best = static_cast<int>(i);
-                    }
-                }
+                // 0.18.2: «Авто» — MJPG, then H264, then uncompressed that fits USB 2.0; failed modes skipped
+                best = AutoPick(modes, autoFps, skipMode, &autoWhy);
+                if (best < 0) best = AutoPick(modes, autoFps, [&](const CamMode& m) { return refused.count(m.Key()) != 0; }, &autoWhy);
                 if (!wantMode.empty() && round == 0) LogMsg(L"Веб-камера: выбранного режима " + wantMode + L" больше нет — выбираю сам");
             }
             // the chosen native type with MF_MT_FRAME_RATE = the mode's rate (the maximum of a range)
@@ -929,20 +1125,22 @@ struct WebcamInput : Input {
                 }
                 return true;
             };
+            Step(L"SetCurrentMediaType (режим камеры)");
             if (best >= 0 && !apply(best)) {
-                // a DirectShow rate or a remembered mode the camera refused: the best Media Foundation mode instead
-                const int targetH = std::clamp(g_outH > 0 ? (std::min)(g_outH, g_outW) : 1080, 480, 1080);
-                int alt = -1;
-                double bs = 1e300;
-                for (size_t i = 0; i < mfCount; ++i) {
-                    if (static_cast<int>(i) == best) continue;
-                    const double sc = Score(modes[i], autoFps, targetH);
-                    if (sc < bs) {
-                        bs = sc;
-                        alt = static_cast<int>(i);
-                    }
+                // a DirectShow rate or a remembered mode the camera refused: the next one «Авто» would take
+                const int first = best;
+                bool applied = false;
+                for (int tries = 0; tries < 4 && !applied; ++tries) {
+                    refused.insert(modes[static_cast<size_t>(best)].Key());
+                    std::wstring why;
+                    int alt = AutoPick(modes, autoFps, skipMode, &why);
+                    if (alt < 0) break;
+                    best = alt;
+                    applied = apply(alt);
+                    if (applied) autoWhy = why;
                 }
-                if (alt < 0 || !apply(alt)) {  // as before 0.15b: read whatever the camera runs
+                if (!applied) {  // as before 0.15b: read whatever the camera runs
+                    best = first;
                     chosen = modes[static_cast<size_t>(best)];
                     stream = sidx[static_cast<size_t>(best)];
                     rd->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE);
@@ -956,6 +1154,7 @@ struct WebcamInput : Input {
             else if (chosen.fourcc == L"YUY2") outs = {MFVideoFormat_YUY2, MFVideoFormat_NV12, MFVideoFormat_RGB32};
             else outs = {MFVideoFormat_NV12, MFVideoFormat_YUY2, MFVideoFormat_RGB32};
             failStep = L"MFCreateMediaType";
+            Step(L"SetCurrentMediaType (вывод NV12 / YUY2 / RGB32)");
             if (FAILED(hrStep = MFCreateMediaType(&outType))) break;
             failStep = nullptr;
             bool set = false;
@@ -1001,14 +1200,17 @@ struct WebcamInput : Input {
             }
             LogI(L"Веб-камера", L"Камера " + Who() + L" открыта: " + chosen.Label() + L" → " + outName + L", кадр " +
                                    std::to_wstring(fw) + L"×" + std::to_wstring(fh) +
-                                   (wantMode.empty() ? L" (режим выбран автоматически)" : L" (режим из свойств)"));
+                                   (wantMode.empty() ? L" (режим выбран автоматически: " + autoWhy + L")" : L" (режим из свойств)"));
             ULONGLONG lastPoll = GetTickCount64();
             const ULONGLONG openedAt = lastPoll;
-            bool fpsLogged = false;
+            fpsFrom = openedAt;  // 0.18.2: «измеряю…» until the first second of frames is counted
+            bool fpsLogged = false, fpsJudged = false, fpsLow = false;
+            const bool uncompressed = !CompressedFcc(chosen.fourcc);
             while (!stop) {
                 const ULONGLONG now = GetTickCount64();
                 if (now - lastPoll >= 250) {
                     lastPoll = now;
+                    Step(L"настройки картинки (IAMCameraControl / IAMVideoProcAmp)");
                     CamCtlPoll(link, src);
                     std::wstring m;
                     bool rgb;
@@ -1022,6 +1224,7 @@ struct WebcamInput : Input {
                 DWORD si = 0, flags = 0;
                 LONGLONG ts = 0;
                 IMFSample* sample = nullptr;
+                Step(L"ReadSample (ожидание кадра)");
                 HRESULT hr = rd->ReadSample(stream, 0, &si, &flags, &ts, &sample);
                 if (FAILED(hr) || (flags & (MF_SOURCE_READERF_ERROR | MF_SOURCE_READERF_ENDOFSTREAM))) {
                     SafeRelease(sample);
@@ -1030,6 +1233,17 @@ struct WebcamInput : Input {
                         LogI(L"Веб-камера", L"Камера " + Who() + L": перезапуск");
                         result = 2;
                         break;
+                    }
+                    // 0.18.2: «MFT оборудования не удалось начать передачу» = this mode does not work on this camera
+                    if (static_cast<unsigned>(hr) == 0xC00D3704u) {
+                        const bool fresh =
+                            CamBadMark(link, Who(), chosen, L"0xC00D3704 — MFT оборудования не начал передачу", wantMode.empty());
+                        if (fresh && wantMode.empty() && !stop) {
+                            LogHr(LV_WARN, L"Веб-камера", L"Камера " + Who() + L": режим " + chosen.Label() + L" не запустился", hr,
+                                  L"«Авто» сразу открывает следующий режим");
+                            result = 2;
+                            break;
+                        }
                     }
                     if (FAILED(hr))
                         LogHr(LV_ERR, L"Веб-камера", L"Камера " + Who() + L" перестала отдавать кадры", hr,
@@ -1051,14 +1265,49 @@ struct WebcamInput : Input {
                 if (!sample) continue;
                 Convert(sample, fw, fh, defStride, outSub, bt709, full);
                 sample->Release();
+                const double want = chosen.Fps();
                 if (!fpsLogged && GetTickCount64() - openedAt >= 4000) {  // measured, not what the driver promised
                     fpsLogged = true;
-                    wchar_t b[120];
-                    swprintf(b, 120, L"Веб-камера: реально %.1f к/с (режим %ls к/с)", FpsX10() / 10.0, FpsText(chosen.Fps()).c_str());
+                    const double got = FpsX10() / 10.0;
+                    fpsLow = want > 1 && got < want * 0.85;
+                    if (want > 1 && got >= want * 0.95) {
+                        std::lock_guard<std::mutex> lk(g_modesMx);
+                        g_fpsOk[link] = true;
+                    }
+                    wchar_t b[160];
+                    swprintf(b, 160, L"Веб-камера: реально %.1f к/с (режим %ls к/с)%ls", got, FpsText(want).c_str(),
+                             fpsLow ? L" — меньше 85 %% заявленного, проверяю ещё 4 с" : L"");
                     LogMsg(b);
+                }
+                // 0.18.2: still under 85 % after 8 s = the mode does not keep its rate on this port / camera. Uncompressed
+                // modes (USB bandwidth) always count; compressed ones only when this camera already showed full rate in
+                // this run — otherwise it is most likely auto exposure in low light, which no mode fixes
+                if (fpsLow && !fpsJudged && GetTickCount64() - openedAt >= 8000) {
+                    fpsJudged = true;
+                    const double got = FpsX10() / 10.0;
+                    bool lightOk = false;
+                    {
+                        std::lock_guard<std::mutex> lk(g_modesMx);
+                        lightOk = g_fpsOk[link];
+                    }
+                    if (got < want * 0.85) {
+                        wchar_t why[120];
+                        swprintf(why, 120, L"реально %.1f к/с из %ls", got, FpsText(want).c_str());
+                        if (uncompressed || lightOk) {
+                            if (CamBadMark(link, Who(), chosen, why, wantMode.empty()) && wantMode.empty()) {
+                                result = 2;
+                                break;
+                            }
+                        } else {
+                            LogI(L"Веб-камера", L"Камера " + Who() + L": " + why +
+                                                   L" — похоже на автоэкспозицию при слабом свете (сжатый режим, USB ни при чём); "
+                                                   L"добавьте света или поставьте экспозицию вручную в свойствах источника");
+                        }
+                    }
                 }
             }
         }
+        Step(L"закрытие камеры (Release / Shutdown)");
         SafeRelease(cur);
         SafeRelease(outType);
         SafeRelease(rd);
@@ -1188,7 +1437,12 @@ struct MediaInput : Input {
     void Start() override {
         stop = false;
         status = 1;
-        th = std::thread([this] { Run(); });
+        running = true;
+        fpsFrom = GetTickCount64();
+        th = std::thread([this] {
+            Run();
+            running = false;
+        });
     }
     bool Wait(ULONGLONG ms) {
         const ULONGLONG end = GetTickCount64() + ms;
@@ -1817,7 +2071,12 @@ struct PhoneInput : Input {
     void Start() override {
         stop = false;
         status = 1;
-        th = std::thread([this] { Run(); });
+        running = true;
+        fpsFrom = GetTickCount64();
+        th = std::thread([this] {
+            Run();
+            running = false;
+        });
     }
     void Halt() override {
         stop = true;
@@ -2354,6 +2613,7 @@ static std::shared_ptr<Input> CreateInput(const Item& it, const std::wstring& ke
         auto w = std::make_shared<WebcamInput>();
         w->link = it.camLink;
         CamCtlGet(it.camLink);  // load the remembered picture settings before the thread starts
+        CamBadLoad(it.camLink);  // 0.18.2: modes that failed on this camera model
         in = w;
     } else if (it.type == IT_MEDIA) {
         auto m = std::make_shared<MediaInput>();
@@ -2386,6 +2646,57 @@ void PhoneUserConnect(const std::wstring& key, int v) {
     else
         g_phoneUser[key] = v;
 }
+
+// 0.18.2: an input that is no longer needed is stopped on a thread of its own — the UI thread never joins a capture
+// thread (in 0.18.1 a webcam thread wedged inside the driver hung the window for good: InputsSync → Halt → join)
+namespace {
+struct Reaping {
+    std::wstring who;
+    ULONGLONG t0 = 0;
+    std::shared_ptr<std::atomic<bool>> done;
+    bool warned = false;
+};
+std::mutex g_reapMx;
+std::vector<Reaping> g_reaping;
+
+std::wstring InputWho(const std::shared_ptr<Input>& in) {
+    if (auto* wc = dynamic_cast<WebcamInput*>(in.get())) return L"Камера " + wc->Who();
+    return L"Источник «" + in->key.substr(0, 60) + L"»";
+}
+
+void ReapAsync(const std::shared_ptr<Input>& in) {
+    in->stop = true;
+    if (auto* wc = dynamic_cast<WebcamInput*>(in.get())) wc->Kick(false);  // a worker thread shuts the device down
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    {
+        std::lock_guard<std::mutex> lk(g_reapMx);
+        for (auto it = g_reaping.begin(); it != g_reaping.end();)
+            it = *it->done ? g_reaping.erase(it) : it + 1;
+        g_reaping.push_back(Reaping{InputWho(in), GetTickCount64(), done, false});
+    }
+    std::thread([in, done] {
+        in->Halt();  // join: here, not on the UI thread
+        *done = true;
+    }).detach();
+}
+
+// UI tick: a stop that takes long is said once (the window does not wait for it)
+void ReapCheck() {
+    std::vector<std::wstring> slow;
+    {
+        std::lock_guard<std::mutex> lk(g_reapMx);
+        const ULONGLONG now = GetTickCount64();
+        for (auto& r : g_reaping)
+            if (!*r.done && !r.warned && now - r.t0 > 5000) {
+                r.warned = true;
+                slow.push_back(r.who);
+            }
+    }
+    for (const auto& w : slow)
+        LogW(L"Веб-камера", w + L" не закрывается уже 5 с (драйвер не возвращает управление). Окно WVC её не ждёт; "
+                                L"если камера не откроется снова — переподключите её USB-кабель или перезапустите WVC");
+}
+}  // namespace
 
 void InputsSync() {
     if (g_quitting) return;
@@ -2440,6 +2751,7 @@ void InputsSync() {
     const ULONGLONG now = GetTickCount64();
     std::vector<std::shared_ptr<Input>> toStop;
     std::vector<std::shared_ptr<Input>> toStart;
+    std::vector<std::shared_ptr<Input>> phoneRestart;
     {
         std::lock_guard<std::mutex> lk(g_inMx);
         for (auto& kv : want) {
@@ -2463,7 +2775,7 @@ void InputsSync() {
                 if (ph->wantCodec != it.phoneCodec) {  // a new transfer mode needs a new connection
                     ph->wantCodec = it.phoneCodec;
                     ph->forceJpeg = false;
-                    toStop.push_back(in);
+                    phoneRestart.push_back(in);  // the socket is closed first, so this join is short
                     in->status = 3;
                     in->failedAt = 0;
                     continue;
@@ -2479,14 +2791,17 @@ void InputsSync() {
             }
         }
     }
-    for (auto& in : toStop) in->Halt();
+    for (auto& in : toStop) ReapAsync(in);  // 0.18.2: never joined on the UI thread
+    for (auto& in : phoneRestart) in->Halt();  // a phone (not a camera driver): the socket is closed, the thread ends
     for (auto& in : toStart) in->Start();
+    ReapCheck();
     // retry failed inputs every 3 s; push phone settings
     std::vector<std::shared_ptr<Input>> all;
     {
         std::lock_guard<std::mutex> lk(g_inMx);
         for (auto& kv : g_inputs) all.push_back(kv.second);
     }
+    std::vector<std::shared_ptr<Input>> abandon;
     for (auto& in : all) {
         // a camera taken over by another app may stop sending frames without any error: wake it up
         if (auto* wc = dynamic_cast<WebcamInput*>(in.get())) {
@@ -2495,16 +2810,46 @@ void InputsSync() {
             if (t0 && (in->status == 1 || in->status == 2) && now2 > since + 5000) {
                 LogMsg(L"Веб-камера: 5 с без кадров — переоткрываю");
                 wc->sessionAt = 0;  // once per session
+                wc->Kick(true);     // 0.18.2: Shutdown on a worker thread
+            }
+            // 0.18.2: one Media Foundation / driver call that does not return (0.18.1: the thread stayed inside the
+            // camera after a mode change and the window hung on it later): 8 s → shut the device down (that makes most
+            // calls return), 20 s → leave the thread behind and open the camera anew with a new one
+            const wchar_t* st = wc->step;
+            const ULONGLONG sa = wc->stepAt;
+            if (wc->running && !wc->abandoned && st && sa && now2 > sa + 8000 && !wc->stepKicked.exchange(true)) {
+                LogW(L"Веб-камера", L"Камера " + wc->Who() + L": «" + st + L"» не завершается " +
+                                       std::to_wstring((now2 - sa) / 1000) + L" с — закрываю устройство, чтобы освободить поток");
                 wc->Kick(true);
             }
+            if (wc->running && !wc->abandoned && st && sa && now2 > sa + 20000) {
+                wc->abandoned = true;
+                LogE(L"Веб-камера", L"Камера " + wc->Who() + L" зависла в драйвере: «" + st + L"» не возвращается " +
+                                       std::to_wstring((now2 - sa) / 1000) +
+                                       L" с даже после закрытия устройства. WVC оставляет этот поток и открывает камеру заново "
+                                       L"(окно не ждёт). Если картинки нет — переподключите USB-кабель камеры или перезапустите WVC");
+                abandon.push_back(in);
+                continue;
+            }
         }
-        if (in->status == 3 && GetTickCount64() - in->failedAt >= 3000) {
+        // 0.18.2: restarted only when its thread has really ended (the join is then instant)
+        if (in->status == 3 && !in->running && GetTickCount64() - in->failedAt >= 3000) {
             in->Halt();
             in->Start();
-        } else if (in->status == 0 && !in->th.joinable()) {
+        } else if (in->status == 0 && !in->running && !in->th.joinable()) {
             in->Start();
         }
         if (auto* ph = dynamic_cast<PhoneInput*>(in.get())) ph->SyncWanted();
+    }
+    if (!abandon.empty()) {
+        {
+            std::lock_guard<std::mutex> lk(g_inMx);
+            for (auto& in : abandon) {
+                auto f = g_inputs.find(in->key);
+                if (f != g_inputs.end() && f->second == in) g_inputs.erase(f);  // the next tick makes a new one
+            }
+        }
+        for (auto& in : abandon) ReapAsync(in);
     }
 }
 
@@ -2607,7 +2952,7 @@ void WebcamRestart(const std::wstring& link) {
     if (auto in = GetInput(L"cam|" + link)) {
         if (auto* wc = dynamic_cast<WebcamInput*>(in.get())) {
             if (in->status == 3) in->failedAt = 0;  // failed: the next tick starts it again
-            else wc->Kick(true);
+            else wc->Kick(true);                     // 0.18.2: the device is shut down on a worker thread
         }
     }
 }
@@ -2672,6 +3017,7 @@ InputStats InputStatsFor(const std::wstring& key) {
     st.exists = true;
     st.status = in->status;
     st.fpsX10 = in->FpsX10();
+    st.measuring = in->FpsMeasuring();
     if (auto f = in->Latest()) {
         st.w = f->w;
         st.h = f->h;
