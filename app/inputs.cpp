@@ -2866,9 +2866,8 @@ static std::wstring LinkIdPart(const std::wstring& link, const wchar_t* tag) {  
     return l.substr(p, e - p);
 }
 
-bool CamRelinkCheck() {
+bool CamRelinkCheck(const std::vector<CamDevice>& cams) {  // 0.18.2: the list comes from the caller (worker thread)
     if (g_quitting) return false;
-    const std::vector<CamDevice> cams = EnumWebcams();
     Project p = ProjSnapshot();
     auto present = [&](const std::wstring& l) {
         for (const auto& c : cams)
